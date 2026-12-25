@@ -1,0 +1,2 @@
+SUBSYSTEM=="typec", RUN+="/usr/local/sbin/j716f-dp-diag-dump.sh typec-%k-%E{ACTION}"
+SUBSYSTEM=="drm", ACTION=="change", RUN+="/usr/local/sbin/j716f-dp-diag-dump.sh drm-%k-change"

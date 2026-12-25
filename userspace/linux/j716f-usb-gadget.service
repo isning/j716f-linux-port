@@ -1,0 +1,12 @@
+[Unit]
+Description=TB-J716F USB-C NCM Network (172.16.42.1) & ACM Serial Console Gadget
+After=systemd-udevd.service sys-kernel-config.mount
+Wants=sys-kernel-config.mount
+
+[Service]
+Type=oneshot
+RemainAfterExit=no
+ExecStart=/usr/local/sbin/j716f-usb-gadget.sh
+
+[Install]
+WantedBy=multi-user.target

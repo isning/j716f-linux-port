@@ -1,0 +1,12 @@
+[Unit]
+Description=Lenovo TB-J716F Quad CS35L41 Halo DSP Factory Impedance Calibration Loader
+After=sound.target
+ConditionPathExists=/var/lib/lenovo-j716f/persist/audio/cs35l41-cal.env
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/j716f-cs35l41-cal-apply.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

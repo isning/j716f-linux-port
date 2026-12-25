@@ -1,0 +1,14 @@
+#!/bin/sh
+PARM=/sys/module/msm/parameters/j716f_factory_gc_lut
+CUR=$(cat "$PARM" 2>/dev/null || echo Y)
+if [ "$CUR" = "Y" ] || [ "$CUR" = "1" ]; then
+  echo 0 | sudo tee "$PARM" >/dev/null
+  MSG="已切换为：原生未校准线性直通 (对比暗部色块死黑)"
+else
+  echo 1 | sudo tee "$PARM" >/dev/null
+  MSG="已切换为：原厂 QDCM Mode 13 10-bit DSPP 防暗部死黑曲线 (已激活)"
+fi
+echo "$MSG"
+if command -v kdialog >/dev/null 2>&1; then
+  kdialog --passivepopup "$MSG" 3 >/dev/null 2>&1 &
+fi

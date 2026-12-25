@@ -1,0 +1,11 @@
+[Unit]
+Description=Re-bind IIO Sensor Proxy to Hexagon SLPI after s2idle resume
+After=suspend.target hexagonrpcd-resume.service
+
+[Service]
+Type=oneshot
+ExecStartPre=/bin/sleep 1.5
+ExecStart=/usr/bin/systemctl restart iio-sensor-proxy.service
+
+[Install]
+WantedBy=suspend.target

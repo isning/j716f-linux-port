@@ -1,0 +1,10 @@
+[Unit]
+Description=Lenovo TB-J716F Wayland 4K@160Hz IRQ, uclamp & KWin RT Tuner
+After=multi-user.target graphical.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/j716f-perf-tune.sh
+
+[Install]
+WantedBy=graphical.target

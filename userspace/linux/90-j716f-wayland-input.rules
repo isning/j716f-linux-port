@@ -1,0 +1,10 @@
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="Goodix Capacitive TouchScreen*", \
+    ENV{ID_INPUT}="1", ENV{ID_INPUT_TOUCHSCREEN}="1", ENV{WL_OUTPUT}="DSI-1", \
+    ENV{LIBINPUT_CALIBRATION_MATRIX}="1 0 0 0 1 0"
+
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="*04F3:3164*", \
+    ENV{ID_INPUT}="1", ENV{ID_INPUT_TOUCHPAD}="1"
+
+SUBSYSTEM=="backlight", KERNEL=="ae94000.dsi.0", \
+    RUN+="/bin/chgrp video /sys/class/backlight/ae94000.dsi.0/brightness /sys/class/backlight/ae94000.dsi.0/bl_power", \
+    RUN+="/bin/chmod 0664 /sys/class/backlight/ae94000.dsi.0/brightness /sys/class/backlight/ae94000.dsi.0/bl_power"

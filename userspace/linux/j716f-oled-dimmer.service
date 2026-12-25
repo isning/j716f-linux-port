@@ -1,0 +1,12 @@
+[Unit]
+Description=Lenovo TB-J716F RM69380 Factory QDCM DSPP 1024-LUT Anti-Black-Crush & Anti-Mura Dimmer
+After=multi-user.target graphical.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/j716f-oled-dimmer.py --curve-mode qdcm-factory --floor-dbv 40 --min-nits 0.35 --lift-scale 1.0 --knee-rgb 64
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=graphical.target

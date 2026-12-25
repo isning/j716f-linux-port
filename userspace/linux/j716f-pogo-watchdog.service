@@ -1,0 +1,12 @@
+[Unit]
+Description=Lenovo TB-J716F Pogo Keyboard MCU Auto-Reset Watchdog
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/j716f-pogo-watchdog.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

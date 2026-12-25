@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodic refresh of Lenovo TB-J716F Wayland KWin RT & cgroup uclamp tuning
+
+[Timer]
+OnBootSec=15s
+OnUnitActiveSec=30s
+Unit=j716f-perf-tune.service
+
+[Install]
+WantedBy=timers.target

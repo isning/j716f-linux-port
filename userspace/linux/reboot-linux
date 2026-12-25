@@ -1,0 +1,20 @@
+#!/usr/bin/env python3
+"""Boot Mainline Linux one-shot via PM8150 PON_SOFT_RB_SPARE (reboot-argument=recovery) with ZERO misc BCB."""
+import os
+import subprocess
+from pathlib import Path
+
+if os.geteuid() != 0:
+    raise SystemExit("Run as root: sudo reboot-linux")
+
+misc = Path("/dev/disk/by-partlabel/misc").resolve()
+if misc == Path("/dev/sda3"):
+    with open(misc, "r+b", buffering=0) as f:
+        if f.read(32) != b"\x00" * 32:
+            f.seek(0)
+            f.write(b"\x00" * 64)
+            os.fsync(f.fileno())
+
+subprocess.run(["sync"], check=True)
+print("Arming PM8150 PON hardware one-shot recovery mode (misc BCB cleared); rebooting into Mainline Linux...")
+subprocess.run(["systemctl", "--no-block", "reboot", "--reboot-argument=recovery"], check=True)

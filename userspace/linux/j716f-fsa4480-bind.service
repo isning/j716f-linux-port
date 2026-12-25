@@ -1,0 +1,12 @@
+[Unit]
+Description=Bind FSA4480 Type-C Analog Audio/SBU Switch after Audio LDOs Enable
+After=sound.target j716f-cs35l41-cal.service
+Wants=j716f-cs35l41-cal.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c "if [ -d /sys/bus/i2c/devices/15-0043 ] && [ ! -e /sys/bus/i2c/devices/15-0043/driver ]; then echo 15-0043 > /sys/bus/i2c/drivers/fsa4480/bind || true; fi"
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,9 @@
+build/
+*.img
+*.tar
+*.tar.gz
+*.tar.xz
+*.tar.zst
+*.zip
+__pycache__/
+*.pyc

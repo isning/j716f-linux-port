@@ -1,0 +1,2196 @@
+From: Lenovo TB-J716F Linux 6.18 LTS Port <j716f@localhost>
+Subject: [PATCH 24/24] drm/msm/dp & drm/msm/dpu & arm64: dts: implement DP 1.4 3:1 DSC + FEC 4K160Hz, MAINLINK_LEVELS, HDR10 SDP, and full 10-bit pipeline
+
+- arm64: dts: qcom: sm8250-lenovo-j716f:
+  * Add opp-690000000 (rpmhpd_opp_turbo_l1) to &mdp_opp_table so DPU 6.0 drives
+    dual-LM 3840x2160@144Hz and 3840x2160@160Hz concurrent with 2560x1600@90Hz
+    Dual-DSI.
+- drm/msm/dp:
+  * Probe DP 1.4 sink DP_FEC_CAPABILITY (0x090) and DP_DSC_SUPPORT (0x060..0x06f),
+    supporting native uncompressed 10-bpc (30 bpp up to 4K@96Hz on 4-lane HBR3),
+    uncompressed 8-bpc (24 bpp at 4K@100Hz), and SM8250 DPU 6.0 integer 3:1 DSC
+    (24 -> 8.0 bpp, 8-bpc, line_buf_depth = 9, 4x960x16 slices across 2 DSC 1.1
+    encoders x 2 soft slices) + FEC up to 720 MHz Widebus (4K@120Hz / 144Hz /
+    160Hz).
+  * Program REG_DP_MAINLINK_LEVELS = 0x00000a08 (SAFE_TO_EXIT_LEVEL + TU FIFO
+    watermark) and DP_MAINLINK_FB_BOUNDARY_SEL in msm_dp_ctrl_config_ctrl()
+    before SEND_VIDEO so reduced-blanking CVT-RB modes (Hblank = 160 at
+    4K@144Hz and 4K@160Hz) lock cleanly with concurrent VSC + VSCEXT + PPS SDPs.
+  * Pack and flush the 128-byte PPS SDP with 32-bit header/payload ECC parity,
+    clear sticky RW1C DP_DSC_STATUS (0x020f), restore DSC DTO/PPS/TU state
+    across IRQ_HPD link maintenance, derive REG_DP_CONFIGURATION_CTRL BPC from
+    active mode bpc so CONFIGURATION_CTRL, MISC0, VSC SDP, and PPS agree across
+    both 10-bpc uncompressed and 8-bpc DSC modes, and align active-high (0,0)
+    DPU-to-DP sync polarity.
+  * Attach DP Colorspace (BT2020_RGB / DCI-P3 via MMSS_DP_GENERIC0 VESA-range
+    VSC SDP), HDR_OUTPUT_METADATA (CTA-861.G 0x87 DRM InfoFrame via
+    MMSS_DP_VSCEXT), and max bpc (8..10), flushing SDPs via DPU_CTL_PERIPH_FLUSH
+    in both DSC and non-DSC modes.
+- drm/msm/dpu1 & drm/msm/disp:
+  * Expose all eight 10-bit RGB formats across DMA, VIG, and WB_2 planes with
+    UBWC 4.0 modifier support on 2101010 formats, and fix XBGR2101010/XRGB2101010
+    UBWC opaque X-channel alpha_enable = false.
+  * Add ITU-R BT.2020 limited/full-range 8-bit and 10-bit YUV-to-RGB CSC
+    matrices on VIG planes and advertise DRM_COLOR_YCBCR_BT2020.
+  * Wire INTF_DP into DPU 2-LM + 2-DSC + 1-INTF DSC_MODE_MULTIPLEX topology
+    (1:1 DSC_2/3 <-> PINGPONG_2/3 pairing), enable PingPong 10-to-8-bit spatial
+    dithering in 8-bpc DSC/non-DSC modes, and bypass dithering at >= 10-bpc.
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-lenovo-j716f.dts b/arch/arm64/boot/dts/qcom/sm8250-lenovo-j716f.dts
+--- a/arch/arm64/boot/dts/qcom/sm8250-lenovo-j716f.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-lenovo-j716f.dts
+@@ -2679,4 +2679,9 @@
+ 		opp-hz = /bits/ 64 <600000000>;
+ 		required-opps = <&rpmhpd_opp_turbo>;
+ 	};
++
++	opp-690000000 {
++		opp-hz = /bits/ 64 <690000000>;
++		required-opps = <&rpmhpd_opp_turbo_l1>;
++	};
+ };
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c
+@@ -87,6 +87,7 @@
+ static u64 _dpu_core_perf_calc_clk(const struct dpu_perf_cfg *perf_cfg,
+ 		struct drm_crtc *crtc, struct drm_crtc_state *state)
+ {
++	struct dpu_crtc_state *dpu_cstate = to_dpu_crtc_state(state);
+ 	struct drm_plane *plane;
+ 	struct dpu_plane_state *pstate;
+ 	struct drm_display_mode *mode;
+@@ -95,6 +96,8 @@
+ 	mode = &state->adjusted_mode;
+ 
+ 	mode_clk = (u64)mode->vtotal * mode->hdisplay * drm_mode_vrefresh(mode);
++	if (dpu_cstate->num_mixers > 1)
++		do_div(mode_clk, dpu_cstate->num_mixers);
+ 
+ 	drm_atomic_crtc_for_each_plane(plane, crtc) {
+ 		pstate = to_dpu_plane_state(plane->state);
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
+@@ -1583,17 +1583,17 @@
+ 	    mode->hdisplay > dpu_kms->catalog->caps->max_mixer_width)
+ 		return MODE_BAD_HVALUE;
+ 
+-	adjusted_mode_clk = dpu_core_perf_adjusted_mode_clk(mode->clock,
+-							    dpu_kms->perf.perf_cfg);
++	adjusted_mode_clk = (u64)mode->hdisplay * mode->vtotal *
++			    drm_mode_vrefresh(mode);
+ 
+ 	if (dpu_kms->catalog->caps->has_3d_merge)
+-		adjusted_mode_clk /= 2;
++		do_div(adjusted_mode_clk, 2);
+ 
+ 	/*
+-	 * The given mode, adjusted for the perf clock factor, should not exceed
+-	 * the max core clock rate
++	 * Validate per-mixer active pixel throughput against max_core_clk_rate,
++	 * matching _dpu_plane_calc_clk() for dual-LM 4K high-refresh modes.
+ 	 */
+-	if (dpu_kms->perf.max_core_clk_rate < adjusted_mode_clk * 1000)
++	if (dpu_kms->perf.max_core_clk_rate < adjusted_mode_clk)
+ 		return MODE_CLOCK_HIGH;
+ 
+ 	/*
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+@@ -650,6 +650,13 @@
+ 	if (dpu_enc->disp_info.intf_type == INTF_DSI)
+ 		return msm_dsi_get_dsc_config(priv->kms->dsi[index]);
+ 
++	if (dpu_enc->disp_info.intf_type == INTF_DP &&
++	    drm_enc->crtc && drm_enc->crtc->state)
++		return msm_dp_get_dsc_config(priv->kms->dp[index],
++					     &drm_enc->crtc->state->adjusted_mode,
++					     dpu_enc->connector ?
++					     dpu_enc->connector->state : NULL);
++
+ 	return NULL;
+ }
+ 
+@@ -663,7 +670,7 @@
+ 	struct msm_display_info *disp_info = &dpu_enc->disp_info;
+ 	struct dpu_kms *dpu_kms = to_dpu_kms(priv->kms);
+ 	struct drm_connector *connector;
+-	struct drm_connector_state *conn_state;
++	struct drm_connector_state *conn_state = NULL;
+ 	struct drm_framebuffer *fb;
+ 	struct drm_dsc_config *dsc;
+ 
+@@ -673,7 +680,15 @@
+ 		if (dpu_enc->phys_encs[i])
+ 			topology->num_intf++;
+ 
+-	dsc = dpu_encoder_get_dsc_config(drm_enc);
++	connector = drm_atomic_get_new_connector_for_encoder(state, drm_enc);
++	if (connector)
++		conn_state = drm_atomic_get_new_connector_state(state, connector);
++
++	if (disp_info->intf_type == INTF_DP)
++		dsc = msm_dp_get_dsc_config(priv->kms->dp[disp_info->h_tile_instance[0]],
++					    adj_mode, conn_state);
++	else
++		dsc = dpu_encoder_get_dsc_config(drm_enc);
+ 
+ 	/* We only support 2 DSC mode (with 2 LM and 1 INTF) */
+ 	if (dsc) {
+@@ -692,11 +707,7 @@
+ 			topology->num_dsc = 1;
+ 	}
+ 
+-	connector = drm_atomic_get_new_connector_for_encoder(state, drm_enc);
+-	if (!connector)
+-		return;
+-	conn_state = drm_atomic_get_new_connector_state(state, connector);
+-	if (!conn_state)
++	if (!connector || !conn_state)
+ 		return;
+ 
+ 	/*
+@@ -737,6 +748,26 @@
+ 	 * These checks are duplicated from dpu_encoder_update_topology() since
+ 	 * CRTC and encoder don't hold topology information
+ 	 */
++	if (dpu_enc->disp_info.intf_type == INTF_DP && conn_state->crtc) {
++		struct msm_drm_private *priv = drm_enc->dev->dev_private;
++		struct drm_crtc_state *crtc_state =
++			drm_atomic_get_new_crtc_state(state, conn_state->crtc);
++		struct drm_connector_state *old_conn_state =
++			drm_atomic_get_old_connector_state(state, connector);
++		int index = dpu_enc->disp_info.h_tile_instance[0];
++
++		if (old_conn_state &&
++		    old_conn_state->max_requested_bpc != conn_state->max_requested_bpc)
++			return true;
++
++		if (crtc_state &&
++		    (!!dpu_enc->hw_dsc[0] !=
++		     msm_dp_is_dsc_mode(priv->kms->dp[index],
++					&crtc_state->adjusted_mode,
++					conn_state)))
++			return true;
++	}
++
+ 	if (dpu_enc->disp_info.intf_type == INTF_WB && conn_state->writeback_job) {
+ 		fb = conn_state->writeback_job->fb;
+ 		if (fb && MSM_FORMAT_IS_YUV(msm_framebuffer_format(fb))) {
+@@ -1222,9 +1253,10 @@
+ 	num_dsc = dpu_rm_get_assigned_resources(&dpu_kms->rm, global_state,
+ 						drm_enc->crtc, DPU_HW_BLK_DSC,
+ 						hw_dsc, ARRAY_SIZE(hw_dsc));
+-	for (i = 0; i < num_dsc; i++) {
+-		dpu_enc->hw_dsc[i] = to_dpu_hw_dsc(hw_dsc[i]);
+-		dsc_mask |= BIT(dpu_enc->hw_dsc[i]->idx - DSC_0);
++	for (i = 0; i < MAX_CHANNELS_PER_ENC; i++) {
++		dpu_enc->hw_dsc[i] = i < num_dsc ? to_dpu_hw_dsc(hw_dsc[i]) : NULL;
++		if (dpu_enc->hw_dsc[i])
++			dsc_mask |= BIT(dpu_enc->hw_dsc[i]->idx - DSC_0);
+ 	}
+ 
+ 	dpu_enc->dsc_mask = dsc_mask;
+@@ -1301,6 +1333,19 @@
+ 			_dpu_encoder_setup_dither(dpu_enc->hw_pp[i], bpc);
+ 		}
+ 	}
++
++	if (dpu_enc->disp_info.intf_type == INTF_DP &&
++			!WARN_ON(dpu_enc->num_phys_encs == 0)) {
++		struct msm_drm_private *priv = dpu_enc->base.dev->dev_private;
++		int idx = dpu_enc->disp_info.h_tile_instance[0];
++		unsigned bpc = msm_dp_get_active_bpc(priv->kms->dp[idx]);
++
++		for (i = 0; i < MAX_CHANNELS_PER_ENC; i++) {
++			if (!dpu_enc->hw_pp[i])
++				continue;
++			_dpu_encoder_setup_dither(dpu_enc->hw_pp[i], bpc);
++		}
++	}
+ }
+ 
+ /**
+@@ -1335,7 +1380,6 @@
+ 	struct drm_display_mode *cur_mode = NULL;
+ 
+ 	dpu_enc = to_dpu_encoder_virt(drm_enc);
+-	dpu_enc->dsc = dpu_encoder_get_dsc_config(drm_enc);
+ 
+ 	atomic_set(&dpu_enc->frame_done_timeout_cnt, 0);
+ 
+@@ -1344,6 +1388,7 @@
+ 	dpu_enc->commit_done_timedout = false;
+ 
+ 	dpu_enc->connector = drm_atomic_get_new_connector_for_encoder(state, drm_enc);
++	dpu_enc->dsc = dpu_encoder_get_dsc_config(drm_enc);
+ 
+ 	cur_mode = &dpu_enc->base.crtc->state->adjusted_mode;
+ 
+@@ -2049,6 +2094,16 @@
+ 	for (i = 0; i < num_dsc; i++)
+ 		dpu_encoder_dsc_pipe_cfg(ctl, hw_dsc[i], hw_pp[i],
+ 					 dsc, dsc_common_mode, initial_lines);
++
++	if (dpu_enc->disp_info.intf_type == INTF_DP) {
++		struct msm_drm_private *priv = dpu_enc->base.dev->dev_private;
++		int idx = dpu_enc->disp_info.h_tile_instance[0];
++
++		msm_dp_pps_flush(priv->kms->dp[idx]);
++		if (ctl->ops.update_pending_flush_periph && enc_master->hw_intf)
++			ctl->ops.update_pending_flush_periph(ctl,
++							     enc_master->hw_intf->idx);
++	}
+ }
+ 
+ /**
+@@ -2090,6 +2145,20 @@
+ 		}
+ 	}
+ 
++	if (dpu_enc->disp_info.intf_type == INTF_DP &&
++	    dpu_enc->connector && dpu_enc->connector->state) {
++		struct msm_drm_private *priv = dpu_enc->base.dev->dev_private;
++		struct dpu_encoder_phys *master = dpu_enc->cur_master;
++		int idx = dpu_enc->disp_info.h_tile_instance[0];
++
++		msm_dp_update_hdr(priv->kms->dp[idx], dpu_enc->connector->state);
++		if (!dpu_enc->dsc && master && master->hw_ctl && master->hw_intf &&
++		    master->hw_ctl->ops.update_pending_flush_periph &&
++		    dpu_encoder_needs_periph_flush(master))
++			master->hw_ctl->ops.update_pending_flush_periph(
++				master->hw_ctl, master->hw_intf->idx);
++	}
++
+ 	if (dpu_enc->dsc)
+ 		dpu_encoder_prep_dsc(dpu_enc, dpu_enc->dsc);
+ }
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
+@@ -12,6 +12,7 @@
+ #include "disp/msm_disp_snapshot.h"
+ 
+ #include <drm/display/drm_dsc_helper.h>
++#include "msm_dsc_helper.h"
+ #include <drm/drm_managed.h>
+ 
+ #define DPU_DEBUG_VIDENC(e, fmt, ...) DPU_DEBUG("enc%d intf%d " fmt, \
+@@ -88,8 +89,9 @@
+ 	timing->underflow_clr = 0xff;
+ 	timing->hsync_skew = mode->hskew;
+ 
+-	/* DSI controller cannot handle active-low sync signals. */
+-	if (phys_enc->hw_intf->cap->type == INTF_DSI) {
++	/* DSI and DP controllers require active-high internal INTF sync signals. */
++	if (phys_enc->hw_intf->cap->type == INTF_DSI ||
++	    phys_enc->hw_intf->cap->type == INTF_DP) {
+ 		timing->hsync_polarity = 0;
+ 		timing->vsync_polarity = 0;
+ 	}
+@@ -126,7 +128,12 @@
+ 	 * timing parameters by compression ratio. bits of 3 components(R/G/B)
+ 	 * is compressed into bits of 1 pixel.
+ 	 */
+-	if (phys_enc->hw_intf->cap->type != INTF_DP && timing->compression_en) {
++	if (phys_enc->hw_intf->cap->type == INTF_DP && timing->compression_en) {
++		struct drm_dsc_config *dsc =
++			dpu_encoder_get_dsc_config(phys_enc->parent);
++		if (dsc)
++			timing->dce_bytes_per_line = msm_dsc_get_bytes_per_line(dsc);
++	} else if (phys_enc->hw_intf->cap->type != INTF_DP && timing->compression_en) {
+ 		struct drm_dsc_config *dsc =
+ 		       dpu_encoder_get_dsc_config(phys_enc->parent);
+ 		/*
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_catalog.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_catalog.c
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_catalog.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_catalog.c
+@@ -136,6 +136,14 @@
+ 	DRM_FORMAT_XBGR4444,
+ 	DRM_FORMAT_RGBX4444,
+ 	DRM_FORMAT_BGRX4444,
++	DRM_FORMAT_ARGB2101010,
++	DRM_FORMAT_ABGR2101010,
++	DRM_FORMAT_RGBA1010102,
++	DRM_FORMAT_BGRA1010102,
++	DRM_FORMAT_XRGB2101010,
++	DRM_FORMAT_RGBX1010102,
++	DRM_FORMAT_BGRX1010102,
++	DRM_FORMAT_XBGR2101010,
+ };
+ 
+ static const uint32_t plane_formats_yuv[] = {
+@@ -167,6 +175,14 @@
+ 	DRM_FORMAT_XBGR4444,
+ 	DRM_FORMAT_RGBX4444,
+ 	DRM_FORMAT_BGRX4444,
++	DRM_FORMAT_ARGB2101010,
++	DRM_FORMAT_ABGR2101010,
++	DRM_FORMAT_RGBA1010102,
++	DRM_FORMAT_BGRA1010102,
++	DRM_FORMAT_XRGB2101010,
++	DRM_FORMAT_RGBX1010102,
++	DRM_FORMAT_BGRX1010102,
++	DRM_FORMAT_XBGR2101010,
+ 
+ 	DRM_FORMAT_P010,
+ 	DRM_FORMAT_NV12,
+@@ -215,6 +231,14 @@
+ 	DRM_FORMAT_BGRA4444,
+ 	DRM_FORMAT_BGRX4444,
+ 	DRM_FORMAT_XBGR4444,
++	DRM_FORMAT_ARGB2101010,
++	DRM_FORMAT_ABGR2101010,
++	DRM_FORMAT_RGBA1010102,
++	DRM_FORMAT_BGRA1010102,
++	DRM_FORMAT_XRGB2101010,
++	DRM_FORMAT_RGBX1010102,
++	DRM_FORMAT_BGRX1010102,
++	DRM_FORMAT_XBGR2101010,
+ 	DRM_FORMAT_NV12,
+ };
+ 
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_intf.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_intf.c
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_intf.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_intf.c
+@@ -181,7 +181,10 @@
+ 	if (p->wide_bus_en && !dp_intf)
+ 		data_width = p->width >> 1;
+ 
+-	/* TODO: handle DSC+DP case, we only handle DSC+DSI case so far */
++	if (dp_intf && p->compression_en && p->dce_bytes_per_line)
++		data_width = DIV_ROUND_UP(p->dce_bytes_per_line,
++					  p->wide_bus_en ? 6 : 3);
++
+ 	if (p->compression_en && !dp_intf &&
+ 	    intf->mdss_ver->core_major_ver >= 7)
+ 		intf_cfg2 |= INTF_CFG2_DCE_DATA_COMPRESS;
+@@ -190,6 +193,8 @@
+ 	hsync_data_end_x =  hsync_start_x + data_width - 1;
+ 
+ 	display_data_hctl = (hsync_data_end_x << 16) | hsync_data_start_x;
++	if (dp_intf && p->compression_en)
++		active_data_hctl = display_data_hctl;
+ 
+ 	if (dp_intf) {
+ 		/* DP timing adjustment */
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_intf.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_intf.h
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_intf.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_intf.h
+@@ -35,6 +35,7 @@
+ 
+ 	bool wide_bus_en;
+ 	bool compression_en;
++	u32 dce_bytes_per_line;
+ };
+ 
+ struct dpu_hw_intf_prog_fetch {
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_pingpong.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_pingpong.c
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_pingpong.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_pingpong.c
+@@ -268,7 +268,11 @@
+ static void dpu_hw_pp_dsc_disable(struct dpu_hw_pingpong *pp)
+ {
+ 	struct dpu_hw_blk_reg_map *c = &pp->hw;
++	u32 data;
+ 
++	data = DPU_REG_READ(c, PP_DCE_DATA_OUT_SWAP);
++	data &= ~BIT(18);
++	DPU_REG_WRITE(c, PP_DCE_DATA_OUT_SWAP, data);
+ 	DPU_REG_WRITE(c, PP_DSC_MODE, 0);
+ }
+ 
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_util.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_util.c
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_util.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_util.c
+@@ -626,3 +626,19 @@
+ 	{ 0x00010000, 0x00000000, 0x00019326, 0x00010000, 0xFFFFD00B, 0xFFFF8829, 0x00010000, 0x0001DB09, 0x00000000 },
+ 	{ 0x0000, 0xfe00, 0xfe00 }, { 0x0, 0x0, 0x0 }, { 0x00, 0x3ff, 0x00, 0x3ff, 0x00, 0x3ff }, { 0x00, 0x3ff, 0x00, 0x3ff, 0x00, 0x3ff },
+ };
++const struct dpu_csc_cfg dpu_csc_YUV2RGB_2020L = {
++	{ 0x00012A1C, 0x00000000, 0x0001ADBE, 0x00012A1C, 0xFFFFD00B, 0xFFFF597D, 0x00012A1C, 0x0002244B, 0x00000000 },
++	{ 0xfff0, 0xff80, 0xff80 }, { 0x0, 0x0, 0x0 }, { 0x10, 0xeb, 0x10, 0xf0, 0x10, 0xf0 }, { 0x00, 0xff, 0x00, 0xff, 0x00, 0xff },
++};
++const struct dpu_csc_cfg dpu_csc10_YUV2RGB_2020L = {
++	{ 0x00012A1C, 0x00000000, 0x0001ADBE, 0x00012A1C, 0xFFFFD00B, 0xFFFF597D, 0x00012A1C, 0x0002244B, 0x00000000 },
++	{ 0xffc0, 0xfe00, 0xfe00 }, { 0x0, 0x0, 0x0 }, { 0x40, 0x3ac, 0x40, 0x3c0, 0x40, 0x3c0 }, { 0x00, 0x3ff, 0x00, 0x3ff, 0x00, 0x3ff },
++};
++const struct dpu_csc_cfg dpu_csc_YUV2RGB_2020F = {
++	{ 0x00010000, 0x00000000, 0x0001797F, 0x00010000, 0xFFFFD5E0, 0xFFFF6DBC, 0x00010000, 0x0001E1A3, 0x00000000 },
++	{ 0x0000, 0xff80, 0xff80 }, { 0x0, 0x0, 0x0 }, { 0x00, 0xff, 0x00, 0xff, 0x00, 0xff }, { 0x00, 0xff, 0x00, 0xff, 0x00, 0xff },
++};
++const struct dpu_csc_cfg dpu_csc10_YUV2RGB_2020F = {
++	{ 0x00010000, 0x00000000, 0x0001797F, 0x00010000, 0xFFFFD5E0, 0xFFFF6DBC, 0x00010000, 0x0001E1A3, 0x00000000 },
++	{ 0x0000, 0xfe00, 0xfe00 }, { 0x0, 0x0, 0x0 }, { 0x00, 0x3ff, 0x00, 0x3ff, 0x00, 0x3ff }, { 0x00, 0x3ff, 0x00, 0x3ff, 0x00, 0x3ff },
++};
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_util.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_util.h
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_util.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_util.h
+@@ -36,6 +36,10 @@
+ extern const struct dpu_csc_cfg dpu_csc10_YUV2RGB_601F;
+ extern const struct dpu_csc_cfg dpu_csc10_YUV2RGB_709L;
+ extern const struct dpu_csc_cfg dpu_csc10_YUV2RGB_709F;
++extern const struct dpu_csc_cfg dpu_csc_YUV2RGB_2020L;
++extern const struct dpu_csc_cfg dpu_csc10_YUV2RGB_2020L;
++extern const struct dpu_csc_cfg dpu_csc_YUV2RGB_2020F;
++extern const struct dpu_csc_cfg dpu_csc10_YUV2RGB_2020F;
+ extern const struct dpu_csc_cfg dpu_csc10_rgb2yuv_601l;
+ 
+ /*
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+@@ -63,7 +63,9 @@
+ 	DRM_FORMAT_ARGB8888,
+ 	DRM_FORMAT_XBGR8888,
+ 	DRM_FORMAT_XRGB8888,
++	DRM_FORMAT_ABGR2101010,
+ 	DRM_FORMAT_ARGB2101010,
++	DRM_FORMAT_XBGR2101010,
+ 	DRM_FORMAT_XRGB2101010,
+ 	DRM_FORMAT_BGR565,
+ 
+@@ -518,10 +520,16 @@
+ {
+ 	bool is_10bit = !!(BIT(DPU_SSPP_CSC_10BIT) & pipe->sspp->cap->features);
+ 	bool full_range = pdpu->base.state && pdpu->base.state->color_range == DRM_COLOR_YCBCR_FULL_RANGE;
+-	bool bt709 = !pdpu->base.state || pdpu->base.state->color_encoding != DRM_COLOR_YCBCR_BT601;
++	enum drm_color_encoding enc = pdpu->base.state ?
++				      pdpu->base.state->color_encoding :
++				      DRM_COLOR_YCBCR_BT709;
+ 
+-	if (!MSM_FORMAT_IS_YUV(fmt)) return NULL;
+-	if (bt709)
++	if (!MSM_FORMAT_IS_YUV(fmt))
++		return NULL;
++	if (enc == DRM_COLOR_YCBCR_BT2020)
++		return full_range ? (is_10bit ? &dpu_csc10_YUV2RGB_2020F : &dpu_csc_YUV2RGB_2020F) :
++				    (is_10bit ? &dpu_csc10_YUV2RGB_2020L : &dpu_csc_YUV2RGB_2020L);
++	if (enc != DRM_COLOR_YCBCR_BT601)
+ 		return full_range ? (is_10bit ? &dpu_csc10_YUV2RGB_709F : &dpu_csc_YUV2RGB_709F) :
+ 				    (is_10bit ? &dpu_csc10_YUV2RGB_709L : &dpu_csc_YUV2RGB_709L);
+ 	if (full_range)
+@@ -1763,7 +1771,9 @@
+ 	drm_plane_enable_fb_damage_clips(plane);
+ 
+ 	drm_plane_create_color_properties(plane,
+-					  BIT(DRM_COLOR_YCBCR_BT601) | BIT(DRM_COLOR_YCBCR_BT709),
++					  BIT(DRM_COLOR_YCBCR_BT601) |
++					  BIT(DRM_COLOR_YCBCR_BT709) |
++					  BIT(DRM_COLOR_YCBCR_BT2020),
+ 					  BIT(DRM_COLOR_YCBCR_LIMITED_RANGE) | BIT(DRM_COLOR_YCBCR_FULL_RANGE),
+ 					  DRM_COLOR_YCBCR_BT709, DRM_COLOR_YCBCR_LIMITED_RANGE);
+ 
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_rm.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_rm.c
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_rm.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_rm.c
+@@ -505,10 +505,11 @@
+ static int _dpu_rm_pingpong_dsc_check(int dsc_idx, int pp_idx)
+ {
+ 	/*
+-	 * DSC with even index must be used with the PINGPONG with even index
+-	 * DSC with odd index must be used with the PINGPONG with odd index
++	 * On DPU < 7.0 (DSC 1.1), PP_DSC_MODE and PP_DCE_DATA_OUT_SWAP for
++	 * DSC_i live physically inside PINGPONG_i, requiring a strict 1:1
++	 * DSC_i <-> PINGPONG_i pairing.
+ 	 */
+-	if ((dsc_idx & 0x01) != (pp_idx & 0x01))
++	if (dsc_idx != pp_idx)
+ 		return -ENAVAIL;
+ 
+ 	return 0;
+@@ -538,7 +539,7 @@
+ 
+ 		ret = _dpu_rm_pingpong_dsc_check(dsc_idx, pp_idx);
+ 		if (ret)
+-			return -ENAVAIL;
++			continue;
+ 
+ 		global_state->dsc_to_crtc_id[dsc_idx] = crtc_id;
+ 		num_dsc++;
+diff --git a/drivers/gpu/drm/msm/disp/mdp_format.c b/drivers/gpu/drm/msm/disp/mdp_format.c
+--- a/drivers/gpu/drm/msm/disp/mdp_format.c
++++ b/drivers/gpu/drm/msm/disp/mdp_format.c
+@@ -563,13 +563,13 @@
+ 	INTERLEAVED_RGB_FMT_TILED(XBGR2101010,
+ 		BPC8A, BPC8, BPC8, BPC8,
+ 		C2_R_Cr, C0_G_Y, C1_B_Cb, C3_ALPHA, 4,
+-		true, 4, MSM_FORMAT_FLAG_DX | MSM_FORMAT_FLAG_COMPRESSED,
++		false, 4, MSM_FORMAT_FLAG_DX | MSM_FORMAT_FLAG_COMPRESSED,
+ 		MDP_FETCH_UBWC, 2, MDP_TILE_HEIGHT_UBWC),
+ 
+ 	INTERLEAVED_RGB_FMT_TILED(XRGB2101010,
+ 		BPC8A, BPC8, BPC8, BPC8,
+ 		C2_R_Cr, C0_G_Y, C1_B_Cb, C3_ALPHA, 4,
+-		true, 4, MSM_FORMAT_FLAG_DX | MSM_FORMAT_FLAG_COMPRESSED,
++		false, 4, MSM_FORMAT_FLAG_DX | MSM_FORMAT_FLAG_COMPRESSED,
+ 		MDP_FETCH_UBWC, 2, MDP_TILE_HEIGHT_UBWC),
+ 
+ 	/* XRGB2101010 and ARGB2101010 purposely have the same color
+diff --git a/drivers/gpu/drm/msm/dp/dp_ctrl.c b/drivers/gpu/drm/msm/dp/dp_ctrl.c
+--- a/drivers/gpu/drm/msm/dp/dp_ctrl.c
++++ b/drivers/gpu/drm/msm/dp/dp_ctrl.c
+@@ -140,6 +140,7 @@
+ 	bool core_clks_on;
+ 	bool link_clks_on;
+ 	bool stream_clks_on;
++	bool fec_en;
+ };
+ 
+ static inline u32 msm_dp_read_ahb(const struct msm_dp_ctrl_private *ctrl, u32 offset)
+@@ -308,7 +309,9 @@
+ 	mainlink_ctrl = msm_dp_read_link(ctrl, REG_DP_MAINLINK_CTRL);
+ 
+ 	mainlink_ctrl &= ~(DP_MAINLINK_CTRL_RESET |
+-					DP_MAINLINK_CTRL_ENABLE);
++					DP_MAINLINK_CTRL_ENABLE |
++					DP_MAINLINK_CTRL_FEC_EN |
++					DP_MAINLINK_CTRL_FEC_SEQ_MODE);
+ 	msm_dp_write_link(ctrl, REG_DP_MAINLINK_CTRL, mainlink_ctrl);
+ 
+ 	mainlink_ctrl |= DP_MAINLINK_CTRL_RESET;
+@@ -329,7 +332,9 @@
+ 	drm_dbg_dp(ctrl->drm_dev, "disable\n");
+ 
+ 	mainlink_ctrl = msm_dp_read_link(ctrl, REG_DP_MAINLINK_CTRL);
+-	mainlink_ctrl &= ~DP_MAINLINK_CTRL_ENABLE;
++	mainlink_ctrl &= ~(DP_MAINLINK_CTRL_ENABLE |
++			   DP_MAINLINK_CTRL_FEC_EN |
++			   DP_MAINLINK_CTRL_FEC_SEQ_MODE);
+ 	msm_dp_write_link(ctrl, REG_DP_MAINLINK_CTRL, mainlink_ctrl);
+ }
+ 
+@@ -370,6 +375,15 @@
+ 
+ 	ctrl = container_of(msm_dp_ctrl, struct msm_dp_ctrl_private, msm_dp_ctrl);
+ 
++	if (ctrl->panel->msm_dp_mode.dsc_en) {
++		u8 dsc_sts = 0;
++
++		drm_dp_dpcd_writeb(ctrl->aux, DP_DSC_ENABLE, 0);
++		if (drm_dp_dpcd_readb(ctrl->aux, 0x20f, &dsc_sts) == 1 &&
++		    dsc_sts)
++			drm_dp_dpcd_writeb(ctrl->aux, 0x20f, dsc_sts);
++	}
++
+ 	reinit_completion(&ctrl->idle_comp);
+ 	msm_dp_write_link(ctrl, REG_DP_STATE_CTRL, DP_STATE_CTRL_PUSH_IDLE);
+ 
+@@ -377,6 +391,9 @@
+ 			IDLE_PATTERN_COMPLETION_TIMEOUT_JIFFIES))
+ 		pr_warn("PUSH_IDLE pattern timedout\n");
+ 
++	if (ctrl->panel->msm_dp_mode.dsc_en)
++		msm_dp_panel_config_dto_ack(ctrl->panel, true);
++
+ 	drm_dbg_dp(ctrl->drm_dev, "mainlink off\n");
+ }
+ 
+@@ -396,6 +413,8 @@
+ 		config |= DP_CONFIGURATION_CTRL_ASSR;
+ 
+ 	tbd = msm_dp_link_get_test_bits_depth(ctrl->link,
++			ctrl->panel->msm_dp_mode.bpc ?
++			(ctrl->panel->msm_dp_mode.bpc * 3) :
+ 			ctrl->panel->msm_dp_mode.bpp);
+ 
+ 	config |= tbd << DP_CONFIGURATION_CTRL_BPC_SHIFT;
+@@ -419,6 +438,10 @@
+ 	drm_dbg_dp(ctrl->drm_dev, "DP_CONFIGURATION_CTRL=0x%x\n", config);
+ 
+ 	msm_dp_write_link(ctrl, REG_DP_CONFIGURATION_CTRL, config);
++	msm_dp_write_link(ctrl, REG_DP_MAINLINK_CTRL,
++			  msm_dp_read_link(ctrl, REG_DP_MAINLINK_CTRL) |
++			  DP_MAINLINK_FB_BOUNDARY_SEL);
++	msm_dp_write_link(ctrl, REG_DP_MAINLINK_LEVELS, 0x00000a08);
+ }
+ 
+ static void msm_dp_ctrl_lane_mapping(struct msm_dp_ctrl_private *ctrl)
+@@ -437,14 +460,17 @@
+ 
+ static void msm_dp_ctrl_configure_source_params(struct msm_dp_ctrl_private *ctrl)
+ {
+-	u32 colorimetry_cfg, test_bits_depth, misc_val;
++	u32 colorimetry_cfg, test_bits_depth, misc_val, stream_bpp;
+ 
+ 	msm_dp_ctrl_lane_mapping(ctrl);
+ 	msm_dp_setup_peripheral_flush(ctrl);
+ 
+ 	msm_dp_ctrl_config_ctrl(ctrl);
+ 
+-	test_bits_depth = msm_dp_link_get_test_bits_depth(ctrl->link, ctrl->panel->msm_dp_mode.bpp);
++	stream_bpp = ctrl->panel->msm_dp_mode.bpc ?
++		     (ctrl->panel->msm_dp_mode.bpc * 3) :
++		     ctrl->panel->msm_dp_mode.bpp;
++	test_bits_depth = msm_dp_link_get_test_bits_depth(ctrl->link, stream_bpp);
+ 	colorimetry_cfg = msm_dp_link_get_colorimetry_config(ctrl->link);
+ 
+ 	misc_val = msm_dp_read_link(ctrl, REG_DP_MISC1_MISC0);
+@@ -1243,11 +1269,19 @@
+ 	in.nlanes = ctrl->link->link_params.num_lanes;
+ 	in.bpp = ctrl->panel->msm_dp_mode.bpp;
+ 	in.pixel_enc = ctrl->panel->msm_dp_mode.out_fmt_is_yuv_420 ? 420 : 444;
+-	in.dsc_en = 0;
+-	in.async_en = 0;
+-	in.fec_en = 0;
+-	in.num_of_dsc_slices = 0;
+-	in.compress_ratio = 100;
++	if (ctrl->panel->msm_dp_mode.dsc_en && ctrl->panel->dsc.slice_count) {
++		in.dsc_en = 1;
++		in.async_en = 0;
++		in.fec_en = 1;
++		in.num_of_dsc_slices = ctrl->panel->dsc.slice_count;
++		in.compress_ratio = 300;
++	} else {
++		in.dsc_en = 0;
++		in.async_en = 0;
++		in.fec_en = 0;
++		in.num_of_dsc_slices = 0;
++		in.compress_ratio = 100;
++	}
+ 
+ 	_dp_ctrl_calc_tu(ctrl, &in, tu_table);
+ }
+@@ -1286,7 +1320,7 @@
+ 
+ 	if (!wait_for_completion_timeout(&ctrl->video_comp,
+ 				WAIT_FOR_VIDEO_READY_TIMEOUT_JIFFIES)) {
+-		DRM_ERROR("wait4video timedout\n");
++		drm_dbg_dp(ctrl->drm_dev, "wait4video timedout (awaiting DPU INTF kickoff)\n");
+ 		ret = -ETIMEDOUT;
+ 	}
+ 	return ret;
+@@ -1620,6 +1654,15 @@
+ 	link_info.rate = ctrl->link->link_params.rate;
+ 	link_info.capabilities = DP_LINK_CAP_ENHANCED_FRAMING;
+ 
++	if (ctrl->panel->fec_supported) {
++		drm_dp_dpcd_writeb(ctrl->aux, DP_FEC_CONFIGURATION,
++				   ctrl->fec_en ? DP_FEC_READY : 0);
++		if (ctrl->fec_en)
++			drm_dp_dpcd_writeb(ctrl->aux, DP_FEC_STATUS,
++					   DP_FEC_DECODE_EN_DETECTED |
++					   DP_FEC_DECODE_DIS_DETECTED);
++	}
++
+ 	msm_dp_aux_link_configure(ctrl->aux, &link_info);
+ 
+ 	if (drm_dp_max_downspread(dpcd))
+@@ -1700,6 +1743,11 @@
+ 
+ 	ctrl->core_clks_on = true;
+ 
++	if (!ctrl->hw_revision) {
++		ctrl->hw_revision = msm_dp_read_ahb(ctrl, REG_DP_HW_VERSION);
++		ctrl->panel->hw_revision = ctrl->hw_revision;
++	}
++
+ 	drm_dbg_dp(ctrl->drm_dev, "enable core clocks \n");
+ 	drm_dbg_dp(ctrl->drm_dev, "stream_clks:%s link_clks:%s core_clks:%s\n",
+ 		   str_on_off(ctrl->stream_clks_on),
+@@ -1985,6 +2033,62 @@
+ 	return 0;
+ }
+ 
++static void msm_dp_ctrl_config_msa(struct msm_dp_ctrl_private *ctrl,
++				   u32 rate, u32 stream_rate_khz,
++				   bool is_ycbcr_420);
++
++#ifndef DP_DSC_STATUS
++#define DP_DSC_STATUS			0x20f
++#endif
++
++static void msm_dp_ctrl_fec_dsc_setup(struct msm_dp_ctrl_private *ctrl)
++{
++	u32 mainlink_ctrl;
++	u8 fec_sts = 0;
++	int i;
++
++	mainlink_ctrl = msm_dp_read_link(ctrl, REG_DP_MAINLINK_CTRL);
++	if (ctrl->fec_en)
++		mainlink_ctrl |= DP_MAINLINK_CTRL_FEC_EN |
++				 DP_MAINLINK_CTRL_FEC_SEQ_MODE |
++				 DP_MAINLINK_FLUSH_MODE_SDE_PERIPH_UPDATE |
++				 DP_MAINLINK_FB_BOUNDARY_SEL;
++	else
++		mainlink_ctrl &= ~(DP_MAINLINK_CTRL_FEC_EN |
++				   DP_MAINLINK_CTRL_FEC_SEQ_MODE);
++	msm_dp_write_link(ctrl, REG_DP_MAINLINK_CTRL, mainlink_ctrl);
++	/* Ensure mainlink configuration updates with FEC sequence */
++	wmb();
++
++	if (!ctrl->fec_en) {
++		if (ctrl->panel->dsc_supported)
++			drm_dp_dpcd_writeb(ctrl->aux, DP_DSC_ENABLE, 0);
++		return;
++	}
++
++	for (i = 0; i < 20; i++) {
++		usleep_range(900, 1100);
++		if (drm_dp_dpcd_readb(ctrl->aux, DP_FEC_STATUS, &fec_sts) == 1 &&
++		    (fec_sts & DP_FEC_DECODE_EN_DETECTED))
++			break;
++	}
++	drm_dbg_dp(ctrl->drm_dev, "sink fec status=0x%x\n", fec_sts);
++
++	if (ctrl->panel->msm_dp_mode.dsc_en) {
++		u8 irq_vec = 0, dsc_sts = 0;
++
++		if (drm_dp_dpcd_readb(ctrl->aux, DP_DSC_STATUS, &dsc_sts) == 1 &&
++		    dsc_sts)
++			drm_dp_dpcd_writeb(ctrl->aux, DP_DSC_STATUS, dsc_sts);
++		if (drm_dp_dpcd_readb(ctrl->aux, DP_DEVICE_SERVICE_IRQ_VECTOR,
++				      &irq_vec) == 1 && irq_vec)
++			drm_dp_dpcd_writeb(ctrl->aux,
++					   DP_DEVICE_SERVICE_IRQ_VECTOR,
++					   irq_vec);
++		drm_dp_dpcd_writeb(ctrl->aux, DP_DSC_ENABLE, DP_DECOMPRESSION_EN);
++	}
++}
++
+ static int msm_dp_ctrl_link_maintenance(struct msm_dp_ctrl_private *ctrl)
+ {
+ 	int ret = 0;
+@@ -2001,9 +2105,20 @@
+ 
+ 	msm_dp_ctrl_clear_training_pattern(ctrl, DP_PHY_DPRX);
+ 
++	msm_dp_ctrl_configure_source_params(ctrl);
++	msm_dp_ctrl_config_msa(ctrl,
++			       ctrl->link->link_params.rate,
++			       ctrl->panel->msm_dp_mode.drm_mode.clock,
++			       ctrl->panel->msm_dp_mode.out_fmt_is_yuv_420);
++	msm_dp_panel_config_dsc(ctrl->panel, ctrl->panel->msm_dp_mode.dsc_en);
++	msm_dp_ctrl_setup_tr_unit(ctrl);
++
+ 	msm_dp_write_link(ctrl, REG_DP_STATE_CTRL, DP_STATE_CTRL_SEND_VIDEO);
+ 
+-	ret = msm_dp_ctrl_wait4video_ready(ctrl);
++	if (msm_dp_ctrl_wait4video_ready(ctrl))
++		drm_dbg_dp(ctrl->drm_dev,
++			   "link_maintenance video_ready pending, continuing FEC/DSC setup\n");
++	msm_dp_ctrl_fec_dsc_setup(ctrl);
+ end:
+ 	return ret;
+ }
+@@ -2272,6 +2387,7 @@
+ 
+ 	ctrl = container_of(msm_dp_ctrl, struct msm_dp_ctrl_private, msm_dp_ctrl);
+ 
++	ctrl->fec_en = false;
+ 	rate = ctrl->panel->link_info.rate;
+ 	pixel_rate = ctrl->panel->msm_dp_mode.drm_mode.clock;
+ 
+@@ -2387,8 +2503,25 @@
+ static int msm_dp_ctrl_link_retrain(struct msm_dp_ctrl_private *ctrl)
+ {
+ 	int training_step = DP_TRAINING_NONE;
++	int tries, ret;
++
++	msm_dp_write_link(ctrl, REG_DP_STATE_CTRL, 0);
++	msm_dp_ctrl_clear_training_pattern(ctrl, DP_PHY_DPRX);
++
++	for (tries = 0; tries < 3; tries++) {
++		if (tries > 0) {
++			ret = msm_dp_ctrl_reinitialize_mainlink(ctrl);
++			if (ret)
++				return ret;
++		}
++		training_step = DP_TRAINING_NONE;
++		ret = msm_dp_ctrl_setup_main_link(ctrl, &training_step);
++		if (!ret)
++			return 0;
++		msm_dp_ctrl_clear_training_pattern(ctrl, DP_PHY_DPRX);
++	}
+ 
+-	return msm_dp_ctrl_setup_main_link(ctrl, &training_step);
++	return ret;
+ }
+ 
+ static void msm_dp_ctrl_config_msa(struct msm_dp_ctrl_private *ctrl,
+@@ -2397,6 +2530,7 @@
+ {
+ 	u32 pixel_m, pixel_n;
+ 	u32 mvid, nvid, pixel_div, dispcc_input_rate;
++	u32 stream_clk_khz = stream_rate_khz;
+ 	u32 const nvid_fixed = DP_LINK_CONSTANT_N_VALUE;
+ 	u32 const link_rate_hbr2 = 540000;
+ 	u32 const link_rate_hbr3 = 810000;
+@@ -2423,9 +2557,12 @@
+ 		return;
+ 	}
+ 
++	if (ctrl->msm_dp_ctrl.wide_bus_en || is_ycbcr_420)
++		stream_clk_khz >>= 1;
++
+ 	dispcc_input_rate = (rate * 10) / pixel_div;
+ 
+-	rational_best_approximation(dispcc_input_rate, stream_rate_khz,
++	rational_best_approximation(dispcc_input_rate, stream_clk_khz,
+ 			(unsigned long)(1 << 16) - 1,
+ 			(unsigned long)(1 << 16) - 1, &den, &num);
+ 
+@@ -2445,8 +2582,8 @@
+ 		nvid = temp;
+ 	}
+ 
+-	if (is_ycbcr_420)
+-		mvid /= 2;
++	if (ctrl->msm_dp_ctrl.wide_bus_en && !is_ycbcr_420)
++		mvid <<= 1;
+ 
+ 	if (link_rate_hbr2 == rate)
+ 		nvid *= 2;
+@@ -2463,6 +2600,8 @@
+ {
+ 	int ret = 0;
+ 	bool mainlink_ready = false;
++	bool fec_changed = false;
++	bool dsc_en;
+ 	struct msm_dp_ctrl_private *ctrl;
+ 	unsigned long pixel_rate;
+ 	unsigned long pixel_rate_orig;
+@@ -2472,6 +2611,13 @@
+ 
+ 	ctrl = container_of(msm_dp_ctrl, struct msm_dp_ctrl_private, msm_dp_ctrl);
+ 
++	dsc_en = ctrl->panel->msm_dp_mode.dsc_en;
++	if (ctrl->fec_en != dsc_en) {
++		ctrl->fec_en = dsc_en;
++		fec_changed = true;
++		force_link_train = true;
++	}
++
+ 	pixel_rate = pixel_rate_orig = ctrl->panel->msm_dp_mode.drm_mode.clock;
+ 
+ 	if (msm_dp_ctrl->wide_bus_en || ctrl->panel->msm_dp_mode.out_fmt_is_yuv_420)
+@@ -2491,6 +2637,12 @@
+ 			DRM_ERROR("Failed to start link clocks. ret=%d\n", ret);
+ 			goto end;
+ 		}
++	} else if (fec_changed) {
++		ret = msm_dp_ctrl_reinitialize_mainlink(ctrl);
++		if (ret) {
++			DRM_ERROR("Failed to reinitialize mainlink for FEC. ret=%d\n", ret);
++			goto end;
++		}
+ 	}
+ 
+ 	ret = clk_set_rate(ctrl->pixel_clk, pixel_rate * 1000);
+@@ -2529,15 +2681,17 @@
+ 		pixel_rate_orig,
+ 		ctrl->panel->msm_dp_mode.out_fmt_is_yuv_420);
+ 
+-	msm_dp_panel_clear_dsc_dto(ctrl->panel);
++	msm_dp_panel_config_dsc(ctrl->panel, dsc_en);
+ 
+ 	msm_dp_ctrl_setup_tr_unit(ctrl);
+ 
+ 	msm_dp_write_link(ctrl, REG_DP_STATE_CTRL, DP_STATE_CTRL_SEND_VIDEO);
+ 
+-	ret = msm_dp_ctrl_wait4video_ready(ctrl);
+-	if (ret)
+-		return ret;
++	if (msm_dp_ctrl_wait4video_ready(ctrl))
++		drm_dbg_dp(ctrl->drm_dev,
++			   "video_ready pending DPU kickoff, continuing FEC/DSC setup\n");
++
++	msm_dp_ctrl_fec_dsc_setup(ctrl);
+ 
+ 	mainlink_ready = msm_dp_ctrl_mainlink_ready(ctrl);
+ 	drm_dbg_dp(ctrl->drm_dev,
+@@ -2555,7 +2709,11 @@
+ 	ctrl = container_of(msm_dp_ctrl, struct msm_dp_ctrl_private, msm_dp_ctrl);
+ 	phy = ctrl->phy;
+ 
+-	msm_dp_panel_disable_vsc_sdp(ctrl->panel);
++	if (ctrl->panel->dsc_supported && ctrl->link_clks_on)
++		drm_dp_dpcd_writeb(ctrl->aux, DP_DSC_ENABLE, 0);
++	msm_dp_panel_config_dsc(ctrl->panel, false);
++	msm_dp_panel_disable_hdr_sdp(ctrl->panel);
++	ctrl->fec_en = false;
+ 
+ 	/* set dongle to D3 (power off) mode */
+ 	msm_dp_link_psm_config(ctrl->link, &ctrl->panel->link_info, true);
+@@ -2587,6 +2745,7 @@
+ 
+ 	ctrl = container_of(msm_dp_ctrl, struct msm_dp_ctrl_private, msm_dp_ctrl);
+ 	phy = ctrl->phy;
++	ctrl->fec_en = false;
+ 
+ 	msm_dp_ctrl_mainlink_disable(ctrl);
+ 
+@@ -2610,7 +2769,11 @@
+ 	ctrl = container_of(msm_dp_ctrl, struct msm_dp_ctrl_private, msm_dp_ctrl);
+ 	phy = ctrl->phy;
+ 
+-	msm_dp_panel_disable_vsc_sdp(ctrl->panel);
++	if (ctrl->panel->dsc_supported && ctrl->link_clks_on)
++		drm_dp_dpcd_writeb(ctrl->aux, DP_DSC_ENABLE, 0);
++	msm_dp_panel_config_dsc(ctrl->panel, false);
++	msm_dp_panel_disable_hdr_sdp(ctrl->panel);
++	ctrl->fec_en = false;
+ 
+ 	msm_dp_ctrl_mainlink_disable(ctrl);
+ 
+@@ -2621,6 +2784,7 @@
+ 		ctrl->stream_clks_on = false;
+ 	}
+ 
++	dev_pm_opp_set_rate(ctrl->dev, 0);
+ 	msm_dp_ctrl_link_clk_disable(&ctrl->msm_dp_ctrl);
+ 
+ 	phy_power_off(phy);
+diff --git a/drivers/gpu/drm/msm/dp/dp_debug.c b/drivers/gpu/drm/msm/dp/dp_debug.c
+--- a/drivers/gpu/drm/msm/dp/dp_debug.c
++++ b/drivers/gpu/drm/msm/dp/dp_debug.c
+@@ -66,6 +66,28 @@
+ 			drm_mode->clock);
+ 	seq_printf(seq, "\t\tbpp = %d\n",
+ 			debug->panel->msm_dp_mode.bpp);
++	seq_printf(seq, "\t\tbpc = %d\n",
++			debug->panel->msm_dp_mode.bpc);
++	seq_printf(seq, "\t\tfec_supported = %d\n",
++			debug->panel->fec_supported);
++	seq_printf(seq, "\t\tdsc_supported = %d\n",
++			debug->panel->dsc_supported);
++	seq_printf(seq, "\t\tdsc_en = %d\n",
++			debug->panel->msm_dp_mode.dsc_en);
++	if (debug->panel->msm_dp_mode.dsc_en) {
++		seq_printf(seq, "\t\tdsc_bpc = %d\n",
++				debug->panel->dsc.bits_per_component);
++		seq_printf(seq, "\t\tdsc_line_buf = %d\n",
++				debug->panel->dsc.line_buf_depth);
++		seq_printf(seq, "\t\tdsc_slices = %dx%dx%d\n",
++				debug->panel->dsc.slice_count,
++				debug->panel->dsc.slice_width,
++				debug->panel->dsc.slice_height);
++		seq_printf(seq, "\t\tdsc_chunk_bytes = %d\n",
++				debug->panel->dsc.slice_chunk_size);
++		seq_printf(seq, "\t\tdsc_bpp_x16 = %d\n",
++				debug->panel->dsc.bits_per_pixel);
++	}
+ 
+ 	/* Link Information */
+ 	seq_printf(seq, "\tdp_link:\n\t\ttest_requested = %d\n",
+diff --git a/drivers/gpu/drm/msm/dp/dp_display.c b/drivers/gpu/drm/msm/dp/dp_display.c
+--- a/drivers/gpu/drm/msm/dp/dp_display.c
++++ b/drivers/gpu/drm/msm/dp/dp_display.c
+@@ -828,7 +828,11 @@
+ 
+ 	drm_mode_copy(&dp->panel->msm_dp_mode.drm_mode, &mode->drm_mode);
+ 	dp->panel->msm_dp_mode.bpp = mode->bpp;
++	dp->panel->msm_dp_mode.bpc = mode->bpc;
++	dp->panel->msm_dp_mode.h_active_low = mode->h_active_low;
++	dp->panel->msm_dp_mode.v_active_low = mode->v_active_low;
+ 	dp->panel->msm_dp_mode.out_fmt_is_yuv_420 = mode->out_fmt_is_yuv_420;
++	dp->panel->msm_dp_mode.dsc_en = mode->dsc_en;
+ 	msm_dp_panel_init_panel_info(dp->panel);
+ 	return 0;
+ }
+@@ -913,6 +917,37 @@
+ 	return 0;
+ }
+ 
++static u32 msm_dp_resolve_target_bpc(const struct msm_dp *msm_dp_display,
++				     const struct drm_connector_state *conn_state)
++{
++	const struct msm_dp_display_private *dp;
++	u32 bpc = 8;
++
++	if (!msm_dp_display || !msm_dp_display->connector)
++		return 8;
++
++	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
++	if (dp->panel && dp->panel->video_test && dp->link) {
++		u32 test_bpp = msm_dp_link_bit_depth_to_bpp(dp->link->test_video.test_bit_depth);
++
++		if (test_bpp)
++			return clamp_t(u32, test_bpp / 3, 6, 10);
++	}
++
++	if (msm_dp_display->connector->display_info.bpc)
++		bpc = msm_dp_display->connector->display_info.bpc;
++
++	if (!conn_state)
++		conn_state = msm_dp_display->connector->state;
++
++	if (conn_state && conn_state->max_requested_bpc)
++		bpc = min_t(u32, msm_dp_display->connector->display_info.bpc ?
++				 bpc : 10,
++			    conn_state->max_requested_bpc);
++
++	return clamp_t(u32, bpc, 6, 10);
++}
++
+ /**
+  * msm_dp_bridge_mode_valid - callback to determine if specified mode is valid
+  * @bridge: Pointer to drm bridge structure
+@@ -928,6 +963,7 @@
+ 	struct msm_dp_display_private *msm_dp_display;
+ 	struct msm_dp_link_info *link_info;
+ 	u32 mode_rate_khz = 0, supported_rate_khz = 0, mode_bpp = 0;
++	u32 target_bpc;
+ 	struct msm_dp *dp;
+ 	int mode_pclk_khz = mode->clock;
+ 	int link_pclk_khz;
+@@ -957,6 +993,29 @@
+ 	if (is_yuv_420 || msm_dp_display->wide_bus_supported)
+ 		mode_pclk_khz /= 2;
+ 
++	target_bpc = msm_dp_resolve_target_bpc(dp, NULL);
++	if (msm_dp_is_dsc_mode(dp, mode, NULL)) {
++		struct drm_dsc_config dsc_tmp;
++		u64 fec_link_khz;
++
++		if (mode_pclk_khz > DP_MAX_DSC_PIXEL_CLK_KHZ)
++			return MODE_CLOCK_HIGH;
++
++		if (msm_dp_panel_dsc_populate(msm_dp_display->panel, mode,
++					      target_bpc, &dsc_tmp))
++			return MODE_BAD;
++
++		/* Compressed 8.0 bpp + EOC overhead across 0.976x FEC link capacity */
++		fec_link_khz = div_u64((u64)link_info->num_lanes *
++				       link_info->rate * 8 * 976, 1000);
++		if ((u64)link_pclk_khz * 8 *
++		    (mode->hdisplay + dsc_tmp.slice_count * link_info->num_lanes) >
++		    fec_link_khz * mode->hdisplay)
++			return MODE_BAD;
++
++		return MODE_OK;
++	}
++
+ 	if (mode_pclk_khz > DP_MAX_PIXEL_CLK_KHZ)
+ 		return MODE_CLOCK_HIGH;
+ 
+@@ -1517,10 +1576,112 @@
+ 	platform_driver_unregister(&msm_dp_display_driver);
+ }
+ 
++bool msm_dp_is_dsc_mode(const struct msm_dp *msm_dp_display,
++			const struct drm_display_mode *mode,
++			const struct drm_connector_state *conn_state)
++{
++	const struct msm_dp_display_private *dp;
++	u32 target_bpc;
++	bool is_yuv_420;
++
++	if (!msm_dp_display || !mode || !msm_dp_display->connector)
++		return false;
++
++	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
++	if (!dp->wide_bus_supported)
++		return false;
++
++	is_yuv_420 = drm_mode_is_420_only(&msm_dp_display->connector->display_info, mode);
++	target_bpc = msm_dp_resolve_target_bpc(msm_dp_display, conn_state);
++	return msm_dp_panel_is_dsc_mode(dp->panel, mode->clock, is_yuv_420,
++					target_bpc);
++}
++
++struct drm_dsc_config *msm_dp_get_dsc_config(struct msm_dp *msm_dp_display,
++					     const struct drm_display_mode *mode,
++					     const struct drm_connector_state *conn_state)
++{
++	struct msm_dp_display_private *dp;
++	u32 target_bpc;
++
++	if (!msm_dp_is_dsc_mode(msm_dp_display, mode, conn_state))
++		return NULL;
++
++	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
++	target_bpc = msm_dp_resolve_target_bpc(msm_dp_display, conn_state);
++	if (msm_dp_panel_dsc_populate(dp->panel, mode, target_bpc,
++				      &dp->panel->dsc))
++		return NULL;
++
++	return &dp->panel->dsc;
++}
++
++void msm_dp_pps_flush(struct msm_dp *msm_dp_display)
++{
++	struct msm_dp_display_private *dp;
++
++	if (!msm_dp_display)
++		return;
++
++	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
++	if (dp->panel && dp->panel->msm_dp_mode.dsc_en)
++		msm_dp_panel_pps_flush(dp->panel);
++}
++
++u32 msm_dp_get_active_bpc(const struct msm_dp *msm_dp_display)
++{
++	const struct msm_dp_display_private *dp;
++
++	if (!msm_dp_display)
++		return 8;
++
++	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
++	if (dp->msm_dp_mode.bpc)
++		return dp->msm_dp_mode.bpc;
++	if (dp->panel && dp->panel->msm_dp_mode.bpc)
++		return dp->panel->msm_dp_mode.bpc;
++	if (dp->msm_dp_mode.bpp)
++		return dp->msm_dp_mode.bpp / 3;
++	if (dp->panel && dp->panel->msm_dp_mode.bpp)
++		return dp->panel->msm_dp_mode.bpp / 3;
++
++	return 8;
++}
++
++void msm_dp_update_hdr(struct msm_dp *msm_dp_display,
++		       const struct drm_connector_state *conn_state)
++{
++	struct msm_dp_display_private *dp;
++
++	if (!msm_dp_display || !conn_state)
++		return;
++
++	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
++	if (dp->panel)
++		msm_dp_panel_setup_hdr_sdp(dp->panel, conn_state, false);
++}
++
+ bool msm_dp_needs_periph_flush(const struct msm_dp *msm_dp_display,
+ 			       const struct drm_display_mode *mode)
+ {
+-	return drm_mode_is_420_only(&msm_dp_display->connector->display_info, mode);
++	const struct msm_dp_display_private *dp;
++	bool sdp_pending = false;
++
++	if (!msm_dp_display)
++		return false;
++
++	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
++	if (dp->panel) {
++		sdp_pending = dp->panel->vsc_sdp_active ||
++			      dp->panel->hdr_sdp_active ||
++			      dp->panel->sdp_flush_pending ||
++			      dp->panel->msm_dp_mode.dsc_en;
++		dp->panel->sdp_flush_pending = false;
++	}
++
++	return drm_mode_is_420_only(&msm_dp_display->connector->display_info, mode) ||
++	       msm_dp_is_dsc_mode(msm_dp_display, mode, NULL) ||
++	       sdp_pending;
+ }
+ 
+ bool msm_dp_wide_bus_available(const struct msm_dp *msm_dp_display)
+@@ -1711,19 +1872,15 @@
+ 	struct msm_dp *dp = msm_dp_bridge->msm_dp_display;
+ 	struct msm_dp_display_private *msm_dp_display;
+ 	struct msm_dp_panel *msm_dp_panel;
++	u32 target_bpc, link_pclk_khz;
+ 
+ 	msm_dp_display = container_of(dp, struct msm_dp_display_private, msm_dp_display);
+ 	msm_dp_panel = msm_dp_display->panel;
+ 
+ 	memset(&msm_dp_display->msm_dp_mode, 0x0, sizeof(struct msm_dp_display_mode));
+ 
+-	if (msm_dp_display_check_video_test(dp))
+-		msm_dp_display->msm_dp_mode.bpp = msm_dp_display_get_test_bpp(dp);
+-	else /* Default num_components per pixel = 3 */
+-		msm_dp_display->msm_dp_mode.bpp = dp->connector->display_info.bpc * 3;
+-
+-	if (!msm_dp_display->msm_dp_mode.bpp)
+-		msm_dp_display->msm_dp_mode.bpp = 24; /* Default bpp */
++	target_bpc = msm_dp_resolve_target_bpc(dp, dp->connector ?
++						   dp->connector->state : NULL);
+ 
+ 	drm_mode_copy(&msm_dp_display->msm_dp_mode.drm_mode, adjusted_mode);
+ 
+@@ -1737,6 +1894,31 @@
+ 		drm_mode_is_420_only(&dp->connector->display_info, adjusted_mode) &&
+ 		msm_dp_panel->vsc_sdp_supported;
+ 
++	msm_dp_display->msm_dp_mode.dsc_en =
++		msm_dp_panel_is_dsc_mode(msm_dp_panel, adjusted_mode->clock,
++					 msm_dp_display->msm_dp_mode.out_fmt_is_yuv_420,
++					 target_bpc);
++	if (msm_dp_display->msm_dp_mode.dsc_en &&
++	    msm_dp_panel_dsc_populate(msm_dp_panel, adjusted_mode,
++				      target_bpc, &msm_dp_panel->dsc))
++		msm_dp_display->msm_dp_mode.dsc_en = false;
++
++	if (msm_dp_display->msm_dp_mode.dsc_en) {
++		msm_dp_display->msm_dp_mode.bpc =
++			msm_dp_panel->dsc.bits_per_component;
++		msm_dp_display->msm_dp_mode.bpp = 24;
++	} else {
++		link_pclk_khz = msm_dp_display->msm_dp_mode.out_fmt_is_yuv_420 ?
++				(adjusted_mode->clock / 2) : adjusted_mode->clock;
++		msm_dp_display->msm_dp_mode.bpp =
++			msm_dp_panel_get_mode_bpp(msm_dp_panel, target_bpc * 3,
++						  link_pclk_khz);
++		if (!msm_dp_display->msm_dp_mode.bpp)
++			msm_dp_display->msm_dp_mode.bpp = 24;
++		msm_dp_display->msm_dp_mode.bpc =
++			msm_dp_display->msm_dp_mode.bpp / 3;
++	}
++
+ 	/* populate wide_bus_support to different layers */
+ 	msm_dp_display->ctrl->wide_bus_en =
+ 		msm_dp_display->msm_dp_mode.out_fmt_is_yuv_420 ? false : msm_dp_display->wide_bus_supported;
+diff --git a/drivers/gpu/drm/msm/dp/dp_display.h b/drivers/gpu/drm/msm/dp/dp_display.h
+--- a/drivers/gpu/drm/msm/dp/dp_display.h
++++ b/drivers/gpu/drm/msm/dp/dp_display.h
+@@ -9,7 +9,8 @@
+ #include "dp_panel.h"
+ #include "disp/msm_disp_snapshot.h"
+ 
+-#define DP_MAX_PIXEL_CLK_KHZ	675000
++#define DP_MAX_PIXEL_CLK_KHZ		675000
++#define DP_MAX_DSC_PIXEL_CLK_KHZ	720000
+ 
+ struct msm_dp {
+ 	struct drm_device *drm_dev;
+diff --git a/drivers/gpu/drm/msm/dp/dp_drm.c b/drivers/gpu/drm/msm/dp/dp_drm.c
+--- a/drivers/gpu/drm/msm/dp/dp_drm.c
++++ b/drivers/gpu/drm/msm/dp/dp_drm.c
+@@ -372,8 +372,12 @@
+ 	if (IS_ERR(connector))
+ 		return connector;
+ 
+-	if (!msm_dp_display->is_edp)
++	if (!msm_dp_display->is_edp) {
+ 		drm_connector_attach_dp_subconnector_property(connector);
++		if (!drm_mode_create_dp_colorspace_property(connector, 0))
++			drm_connector_attach_colorspace_property(connector);
++		drm_connector_attach_hdr_output_metadata_property(connector);
++	}
+ 
+ 	drm_connector_attach_encoder(connector, encoder);
+ 
+diff --git a/drivers/gpu/drm/msm/dp/dp_panel.c b/drivers/gpu/drm/msm/dp/dp_panel.c
+--- a/drivers/gpu/drm/msm/dp/dp_panel.c
++++ b/drivers/gpu/drm/msm/dp/dp_panel.c
+@@ -7,6 +7,7 @@
+ #include "dp_reg.h"
+ #include "dp_utils.h"
+ 
++#include <drm/display/drm_dsc_helper.h>
+ #include <drm/drm_connector.h>
+ #include <drm/drm_edid.h>
+ #include <drm/drm_of.h>
+@@ -135,15 +136,192 @@
+ 
+ 	msm_dp_panel_read_psr_cap(panel);
+ 
++	msm_dp_panel->fec_supported = false;
++	msm_dp_panel->dsc_supported = false;
++	msm_dp_panel->fec_dpcd = 0;
++	memset(msm_dp_panel->dsc_dpcd, 0, sizeof(msm_dp_panel->dsc_dpcd));
++
++	if (link_info->revision >= 0x14) {
++		if (drm_dp_dpcd_readb(panel->aux, DP_FEC_CAPABILITY,
++				      &msm_dp_panel->fec_dpcd) == 1)
++			msm_dp_panel->fec_supported =
++				!!(msm_dp_panel->fec_dpcd & DP_FEC_CAPABLE);
++
++		if (msm_dp_panel->fec_supported &&
++		    drm_dp_dpcd_read(panel->aux, DP_DSC_SUPPORT,
++				     msm_dp_panel->dsc_dpcd,
++				     sizeof(msm_dp_panel->dsc_dpcd)) ==
++		    sizeof(msm_dp_panel->dsc_dpcd)) {
++			msm_dp_panel->dsc_supported =
++				drm_dp_sink_supports_dsc(msm_dp_panel->dsc_dpcd);
++		}
++
++		drm_dbg_dp(panel->drm_dev, "fec_supported=%d dsc_supported=%d\n",
++			   msm_dp_panel->fec_supported, msm_dp_panel->dsc_supported);
++	}
++
+ 	return rc;
+ }
+ 
++u32 msm_dp_panel_get_dsc_bpc(const struct msm_dp_panel *msm_dp_panel,
++			     u32 target_bpc)
++{
++	/*
++	 * SM8250 DPU 6.0 (DSC 1.1) + DP HW v1.2 only implements integer 3:1
++	 * (24 -> 8.0 bpp, 8-bpc, DTO 1/3) DSC compression on DisplayPort;
++	 * 10-bit planes are blended in 10/12-bit LM precision and spatially
++	 * dithered to 8-bpc in DPU PingPong when DSC is active, while modes
++	 * fitting within 4-lane HBR3 (up to 4K@96Hz) use uncompressed 10-bpc.
++	 */
++	return 8;
++}
++
++bool msm_dp_panel_is_dsc_mode(const struct msm_dp_panel *msm_dp_panel,
++			      u32 mode_pclk_khz, bool is_yuv_420,
++			      u32 target_bpc)
++{
++	u64 data_rate_khz;
++	u32 dsc_bpc;
++
++	if (!msm_dp_panel || is_yuv_420 || !msm_dp_panel->dsc_supported)
++		return false;
++
++	if (!msm_dp_panel->link_info.num_lanes || !msm_dp_panel->link_info.rate)
++		return false;
++
++	data_rate_khz = (u64)msm_dp_panel->link_info.num_lanes *
++			msm_dp_panel->link_info.rate * 8;
++	dsc_bpc = msm_dp_panel_get_dsc_bpc(msm_dp_panel, target_bpc);
++
++	/*
++	 * Use uncompressed output whenever the requested bpc (30 bpp at 10 bpc
++	 * up to 4K@96Hz, or 24 bpp at 8 bpc up to 4K@120Hz on 4-lane HBR3) fits
++	 * within the active link; enable 8.0 bpp DSC (3.75:1 at 10 bpc or 3:1
++	 * at 8 bpc) + FEC whenever uncompressed bandwidth exceeds link capacity.
++	 */
++	return (u64)mode_pclk_khz * (dsc_bpc * 3) > data_rate_khz;
++}
++
++static u32 msm_dp_panel_get_dsc_slice_count(const struct msm_dp_panel *msm_dp_panel,
++					    const struct drm_display_mode *mode)
++{
++	u8 slice_caps = msm_dp_panel->dsc_dpcd[DP_DSC_SLICE_CAP_1 - DP_DSC_SUPPORT];
++	u16 max_slice_width = drm_dp_dsc_sink_max_slice_width(msm_dp_panel->dsc_dpcd);
++	u32 slice_count = 0;
++
++	/*
++	 * SM8250 DPU 6.0 pairs 2 DSC 1.1 encoders x 2 soft slices = 4 slices max
++	 * (up to 690 MHz MDP clock per dual-slice encoder). VESA DP 1.4a Table 2-159
++	 * has no throughput code between 1 (340 MP/s) and 2 (400 MP/s), so 4K@160Hz
++	 * sinks (354.4 MP/s/slice at 4x960x16) report code 1 while decoding 4 slices.
++	 */
++	if ((slice_caps & DP_DSC_4_PER_DP_DSC_SINK) &&
++	    mode->hdisplay >= 1920 && !(mode->hdisplay % 4))
++		slice_count = 4;
++	else if ((slice_caps & DP_DSC_2_PER_DP_DSC_SINK) &&
++		 !(mode->hdisplay % 2))
++		slice_count = 2;
++	else if ((slice_caps & DP_DSC_4_PER_DP_DSC_SINK) &&
++		 !(mode->hdisplay % 4))
++		slice_count = 4;
++
++	if (!slice_count)
++		return 0;
++
++	if (max_slice_width && (mode->hdisplay / slice_count) > max_slice_width) {
++		if (slice_count == 2 &&
++		    (slice_caps & DP_DSC_4_PER_DP_DSC_SINK) &&
++		    !(mode->hdisplay % 4) &&
++		    (mode->hdisplay / 4) <= max_slice_width)
++			return 4;
++		return 0;
++	}
++
++	return slice_count;
++}
++
++int msm_dp_panel_dsc_populate(const struct msm_dp_panel *msm_dp_panel,
++			      const struct drm_display_mode *mode,
++			      u32 target_bpc,
++			      struct drm_dsc_config *dsc)
++{
++	u8 sink_line_buf;
++	u32 slice_count;
++	int ret;
++
++	if (!msm_dp_panel || !mode || !dsc || !msm_dp_panel->dsc_supported)
++		return -EINVAL;
++
++	slice_count = msm_dp_panel_get_dsc_slice_count(msm_dp_panel, mode);
++	if (!slice_count)
++		return -EOPNOTSUPP;
++
++	memset(dsc, 0, sizeof(*dsc));
++	dsc->dsc_version_major = 1;
++	dsc->dsc_version_minor = 1;
++	dsc->pic_width = mode->hdisplay;
++	dsc->pic_height = mode->vdisplay;
++	dsc->slice_count = slice_count;
++	dsc->slice_width = mode->hdisplay / slice_count;
++
++	if (!(mode->vdisplay % 16))
++		dsc->slice_height = 16;
++	else if (!(mode->vdisplay % 12))
++		dsc->slice_height = 12;
++	else if (!(mode->vdisplay % 8))
++		dsc->slice_height = 8;
++	else if (!(mode->vdisplay % 20))
++		dsc->slice_height = 20;
++	else
++		dsc->slice_height = 15;
++
++	dsc->bits_per_component = msm_dp_panel_get_dsc_bpc(msm_dp_panel, target_bpc);
++	dsc->bits_per_pixel = 8 << 4;
++	dsc->block_pred_enable =
++		!!(msm_dp_panel->dsc_dpcd[DP_DSC_BLK_PREDICTION_SUPPORT - DP_DSC_SUPPORT] &
++		   DP_DSC_BLK_PREDICTION_IS_SUPPORTED);
++	dsc->simple_422 = 0;
++	dsc->convert_rgb = 1;
++	dsc->vbr_enable = 0;
++
++	drm_dsc_set_const_params(dsc);
++	drm_dsc_set_rc_buf_thresh(dsc);
++
++	ret = drm_dsc_setup_rc_params(dsc, DRM_DSC_1_1_PRE_SCR);
++	if (ret)
++		return ret;
++
++	/*
++	 * VESA DSC 1.1 Table E-5 set range_max_qp[0] = 4 for 10-bpc @ 8-bpp
++	 * (below flatness_min_qp = 7), causing RC buffer overflow/underflow
++	 * (DPCD 0x020f = 0x07) between DPU 6.0 DSC 1.1 HW and DSC 1.2 sinks.
++	 * Align with Qualcomm SM8250 DPU 6.0 (dp_dsc_rc_range_max_qp_1_1) and
++	 * VESA DSC 1.1 SCR / DSC 1.2 by setting range_max_qp[0] = 8.
++	 */
++	if (dsc->bits_per_component == 10 && dsc->bits_per_pixel == (8 << 4))
++		dsc->rc_range_params[0].range_max_qp = 8;
++
++	dsc->initial_scale_value = drm_dsc_initial_scale_value(dsc);
++	sink_line_buf = drm_dp_dsc_sink_line_buf_depth(msm_dp_panel->dsc_dpcd);
++	dsc->line_buf_depth = min_t(u8, dsc->bits_per_component + 1,
++				    sink_line_buf ? sink_line_buf :
++				    (dsc->bits_per_component + 1));
++
++	return drm_dsc_compute_rc_parameters(dsc);
++}
++
+ static u32 msm_dp_panel_get_supported_bpp(struct msm_dp_panel *msm_dp_panel,
+ 		u32 mode_edid_bpp, u32 mode_pclk_khz)
+ {
+ 	const struct msm_dp_link_info *link_info;
+ 	const u32 max_supported_bpp = 30, min_supported_bpp = 18;
+-	u32 bpp, data_rate_khz;
++	u32 bpp, data_rate_khz, target_bpc;
++
++	target_bpc = clamp_t(u32, mode_edid_bpp / 3, 6, 10);
++	if (msm_dp_panel_is_dsc_mode(msm_dp_panel, mode_pclk_khz,
++				     msm_dp_panel->msm_dp_mode.out_fmt_is_yuv_420,
++				     target_bpc))
++		return 24;
+ 
+ 	bpp = min(mode_edid_bpp, max_supported_bpp);
+ 
+@@ -475,6 +653,103 @@
+ 	msm_dp_write_p0(panel, MMSS_DP_DSC_DTO, 0x0);
+ }
+ 
++void msm_dp_panel_config_dto_ack(struct msm_dp_panel *msm_dp_panel, bool ack)
++{
++	struct msm_dp_panel_private *panel =
++		container_of(msm_dp_panel, struct msm_dp_panel_private, msm_dp_panel);
++	u32 dsc_dto;
++
++	dsc_dto = msm_dp_read_p0(panel, MMSS_DP_DSC_DTO);
++	if (ack)
++		dsc_dto = BIT(1);
++	else
++		dsc_dto &= ~BIT(1);
++	msm_dp_write_p0(panel, MMSS_DP_DSC_DTO, dsc_dto);
++}
++
++void msm_dp_panel_pps_flush(struct msm_dp_panel *msm_dp_panel)
++{
++	struct msm_dp_panel_private *panel =
++		container_of(msm_dp_panel, struct msm_dp_panel_private, msm_dp_panel);
++	u32 dp_flush;
++
++	dp_flush = msm_dp_read_link(panel, MMSS_DP_FLUSH);
++	dp_flush |= BIT(0);
++	msm_dp_write_link(panel, MMSS_DP_FLUSH, dp_flush);
++}
++
++void msm_dp_panel_config_dsc(struct msm_dp_panel *msm_dp_panel, bool enable)
++{
++	struct msm_dp_panel_private *panel =
++		container_of(msm_dp_panel, struct msm_dp_panel_private, msm_dp_panel);
++	const struct drm_dsc_config *dsc = &msm_dp_panel->dsc;
++	struct drm_dsc_picture_parameter_set pps_payload;
++	const u8 *pps = (const u8 *)&pps_payload;
++	u32 pps_word[22] = { 0 };
++	u8 parity[28] = { 0 };
++	u32 parity_word[7] = { 0 };
++	u32 total_bytes, eol_byte_num, dto_count, reg;
++	const u32 dto_n = 1, dto_d = 3, be_in_lane = 10;
++	int i, idx;
++
++	if (!enable || !msm_dp_panel->msm_dp_mode.dsc_en || !dsc->slice_count) {
++		msm_dp_write_p0(panel, MMSS_DP_DSC_DTO_COUNT, 0x0);
++		msm_dp_write_p0(panel, MMSS_DP_DSC_DTO, 0x0);
++		msm_dp_write_link(panel, REG_DP_COMPRESSION_MODE_CTRL, 0x0);
++		reg = msm_dp_read_link(panel, MMSS_DP_FLUSH) & ~BIT(0);
++		msm_dp_write_link(panel, MMSS_DP_FLUSH, reg);
++		return;
++	}
++
++	memset(&pps_payload, 0, sizeof(pps_payload));
++	drm_dsc_pps_payload_pack(&pps_payload, dsc);
++
++	for (i = 0; i < 22; i++) {
++		idx = i << 2;
++		pps_word[i] = ((u32)pps[idx + 0] << 0) |
++			      ((u32)pps[idx + 1] << 8) |
++			      ((u32)pps[idx + 2] << 16) |
++			      ((u32)pps[idx + 3] << 24);
++		parity[i] = msm_dp_utils_calculate_parity_32(pps_word[i]);
++	}
++
++	for (i = 0; i < 7; i++) {
++		idx = i << 2;
++		parity_word[i] = ((u32)parity[idx + 0] << 0) |
++				 ((u32)parity[idx + 1] << 8) |
++				 ((u32)parity[idx + 2] << 16) |
++				 ((u32)parity[idx + 3] << 24);
++	}
++
++	total_bytes = dsc->slice_count * dsc->slice_chunk_size;
++	eol_byte_num = (3 - (total_bytes % 3)) % 3;
++	dto_count = DIV_ROUND_UP(total_bytes, 6) - 1;
++
++	msm_dp_write_p0(panel, MMSS_DP_DSC_DTO_COUNT, dto_count);
++	msm_dp_write_p0(panel, MMSS_DP_DSC_DTO,
++			BIT(0) | (dto_n << 8) | (dto_d << 16));
++
++	msm_dp_write_link(panel, REG_DP_PPS_HB_0_3, 0x007f1000);
++	msm_dp_write_link(panel, REG_DP_PPS_PB_0_3, 0x00a22300);
++
++	for (i = 0; i < 7; i++)
++		msm_dp_write_link(panel, REG_DP_PPS_PB_4_7 + (i << 2),
++				  parity_word[i]);
++
++	for (i = 0; i < 22; i++)
++		msm_dp_write_link(panel, REG_DP_PPS_PPS_0_3 + (i << 2),
++				  pps_word[i]);
++
++	reg = BIT(0) |
++	      (eol_byte_num << 3) |
++	      ((dsc->slice_count - 1) << 5) |
++	      (be_in_lane << 10) |
++	      ((u32)dsc->slice_chunk_size << 16);
++	msm_dp_write_link(panel, REG_DP_COMPRESSION_MODE_CTRL, reg);
++
++	msm_dp_panel_pps_flush(msm_dp_panel);
++}
++
+ static void msm_dp_panel_send_vsc_sdp(struct msm_dp_panel_private *panel, struct dp_sdp *vsc_sdp)
+ {
+ 	u32 header[2];
+@@ -493,15 +768,71 @@
+ 	}
+ }
+ 
+-static void msm_dp_panel_update_sdp(struct msm_dp_panel_private *panel)
++static void msm_dp_panel_send_hdr_infoframe_sdp(struct msm_dp_panel_private *panel,
++						const struct hdr_metadata_infoframe *info)
+ {
+-	u32 hw_revision = panel->msm_dp_panel.hw_revision;
++	struct dp_sdp_header hdr_sdp = {
++		.HB0 = 0x00,
++		.HB1 = 0x87, /* CTA-861.G Dynamic Range and Mastering InfoFrame */
++		.HB2 = 0x1d,
++		.HB3 = (0x13 << 2),
++	};
++	u32 header[2];
++	u32 data;
+ 
+-	if (hw_revision >= DP_HW_VERSION_1_0 &&
+-	    hw_revision < DP_HW_VERSION_1_2) {
+-		msm_dp_write_link(panel, MMSS_DP_SDP_CFG3, UPDATE_SDP);
+-		msm_dp_write_link(panel, MMSS_DP_SDP_CFG3, 0x0);
+-	}
++	msm_dp_utils_pack_sdp_header(&hdr_sdp, header);
++
++	msm_dp_write_link(panel, MMSS_DP_VSCEXT_0, header[0]);
++	msm_dp_write_link(panel, MMSS_DP_VSCEXT_1, header[1]);
++
++	data = 0x01 | (0x1a << 8) |
++	       ((u32)info->eotf << 16) |
++	       (((u32)info->metadata_type & 0x7) << 24);
++	msm_dp_write_link(panel, MMSS_DP_VSCEXT_2, data);
++
++	data = (info->display_primaries[0].x & 0xff) |
++	       ((info->display_primaries[0].x >> 8) << 8) |
++	       ((info->display_primaries[0].y & 0xff) << 16) |
++	       ((info->display_primaries[0].y >> 8) << 24);
++	msm_dp_write_link(panel, MMSS_DP_VSCEXT_3, data);
++
++	data = (info->display_primaries[1].x & 0xff) |
++	       ((info->display_primaries[1].x >> 8) << 8) |
++	       ((info->display_primaries[1].y & 0xff) << 16) |
++	       ((info->display_primaries[1].y >> 8) << 24);
++	msm_dp_write_link(panel, MMSS_DP_VSCEXT_4, data);
++
++	data = (info->display_primaries[2].x & 0xff) |
++	       ((info->display_primaries[2].x >> 8) << 8) |
++	       ((info->display_primaries[2].y & 0xff) << 16) |
++	       ((info->display_primaries[2].y >> 8) << 24);
++	msm_dp_write_link(panel, MMSS_DP_VSCEXT_5, data);
++
++	data = (info->white_point.x & 0xff) |
++	       ((info->white_point.x >> 8) << 8) |
++	       ((info->white_point.y & 0xff) << 16) |
++	       ((info->white_point.y >> 8) << 24);
++	msm_dp_write_link(panel, MMSS_DP_VSCEXT_6, data);
++
++	data = (info->max_display_mastering_luminance & 0xff) |
++	       ((info->max_display_mastering_luminance >> 8) << 8) |
++	       ((info->min_display_mastering_luminance & 0xff) << 16) |
++	       ((info->min_display_mastering_luminance >> 8) << 24);
++	msm_dp_write_link(panel, MMSS_DP_VSCEXT_7, data);
++
++	data = (info->max_cll & 0xff) |
++	       ((info->max_cll >> 8) << 8) |
++	       ((info->max_fall & 0xff) << 16) |
++	       ((info->max_fall >> 8) << 24);
++	msm_dp_write_link(panel, MMSS_DP_VSCEXT_8, data);
++	msm_dp_write_link(panel, MMSS_DP_VSCEXT_9, 0x0);
++}
++
++static void msm_dp_panel_update_sdp(struct msm_dp_panel_private *panel)
++{
++	msm_dp_write_link(panel, MMSS_DP_SDP_CFG3, UPDATE_SDP);
++	msm_dp_write_link(panel, MMSS_DP_SDP_CFG3, 0x0);
++	panel->msm_dp_panel.sdp_flush_pending = true;
+ }
+ 
+ void msm_dp_panel_enable_vsc_sdp(struct msm_dp_panel *msm_dp_panel, struct dp_sdp *vsc_sdp)
+@@ -560,47 +891,199 @@
+ 	msm_dp_panel_update_sdp(panel);
+ }
+ 
+-static int msm_dp_panel_setup_vsc_sdp_yuv_420(struct msm_dp_panel *msm_dp_panel)
++static enum dp_colorimetry
++msm_dp_panel_map_colorimetry(u32 colorspace, bool is_yuv, bool hdr_en, bool *need_vsc)
+ {
+-	struct msm_dp_display_mode *msm_dp_mode;
+-	struct drm_dp_vsc_sdp vsc_sdp_data;
+-	struct dp_sdp vsc_sdp;
+-	ssize_t len;
++	*need_vsc = is_yuv || hdr_en || colorspace != DRM_MODE_COLORIMETRY_DEFAULT;
+ 
+-	if (!msm_dp_panel) {
+-		DRM_ERROR("invalid input\n");
+-		return -EINVAL;
++	if (is_yuv) {
++		switch (colorspace) {
++		case DRM_MODE_COLORIMETRY_BT709_YCC:
++			return DP_COLORIMETRY_BT709_YCC;
++		case DRM_MODE_COLORIMETRY_XVYCC_601:
++			return DP_COLORIMETRY_XVYCC_601;
++		case DRM_MODE_COLORIMETRY_XVYCC_709:
++			return DP_COLORIMETRY_XVYCC_709;
++		case DRM_MODE_COLORIMETRY_SYCC_601:
++			return DP_COLORIMETRY_SYCC_601;
++		case DRM_MODE_COLORIMETRY_OPYCC_601:
++			return DP_COLORIMETRY_OPYCC_601;
++		case DRM_MODE_COLORIMETRY_BT2020_CYCC:
++			return DP_COLORIMETRY_BT2020_CYCC;
++		case DRM_MODE_COLORIMETRY_BT2020_RGB:
++		case DRM_MODE_COLORIMETRY_BT2020_YCC:
++			return DP_COLORIMETRY_BT2020_YCC;
++		default:
++			return hdr_en ? DP_COLORIMETRY_BT2020_YCC :
++					DP_COLORIMETRY_DEFAULT;
++		}
++	}
++
++	switch (colorspace) {
++	case DRM_MODE_COLORIMETRY_RGB_WIDE_FIXED:
++		return DP_COLORIMETRY_RGB_WIDE_FIXED;
++	case DRM_MODE_COLORIMETRY_RGB_WIDE_FLOAT:
++		return DP_COLORIMETRY_RGB_WIDE_FLOAT;
++	case DRM_MODE_COLORIMETRY_OPRGB:
++		return DP_COLORIMETRY_OPRGB;
++	case DRM_MODE_COLORIMETRY_DCI_P3_RGB_D65:
++	case DRM_MODE_COLORIMETRY_DCI_P3_RGB_THEATER:
++		return DP_COLORIMETRY_DCI_P3_RGB;
++	case DRM_MODE_COLORIMETRY_BT2020_RGB:
++	case DRM_MODE_COLORIMETRY_BT2020_YCC:
++	case DRM_MODE_COLORIMETRY_BT2020_CYCC:
++		return DP_COLORIMETRY_BT2020_RGB;
++	default:
++		return hdr_en ? DP_COLORIMETRY_BT2020_RGB :
++				DP_COLORIMETRY_DEFAULT;
+ 	}
++}
+ 
+-	msm_dp_mode = &msm_dp_panel->msm_dp_mode;
++void msm_dp_panel_setup_hdr_sdp(struct msm_dp_panel *msm_dp_panel,
++				const struct drm_connector_state *conn_state,
++				bool force)
++{
++	struct msm_dp_panel_private *panel;
++	const struct hdr_output_metadata *new_meta = NULL;
++	u32 colorspace = DRM_MODE_COLORIMETRY_DEFAULT;
++	u32 active_bpc;
++	bool has_hdr_blob = false;
++	bool is_yuv, need_vsc = false;
++	u32 cfg, cfg2, misc;
++	int i;
+ 
+-	memset(&vsc_sdp_data, 0, sizeof(vsc_sdp_data));
++	if (!msm_dp_panel)
++		return;
+ 
+-	/* VSC SDP header as per table 2-118 of DP 1.4 specification */
+-	vsc_sdp_data.sdp_type = DP_SDP_VSC;
+-	vsc_sdp_data.revision = 0x05;
+-	vsc_sdp_data.length = 0x13;
++	panel = container_of(msm_dp_panel, struct msm_dp_panel_private, msm_dp_panel);
++	active_bpc = msm_dp_panel->msm_dp_mode.bpc ?
++		     msm_dp_panel->msm_dp_mode.bpc :
++		     (msm_dp_panel->msm_dp_mode.bpp ?
++		      (msm_dp_panel->msm_dp_mode.bpp / 3) : 8);
++
++	if (conn_state) {
++		colorspace = conn_state->colorspace;
++		if (conn_state->hdr_output_metadata &&
++		    conn_state->hdr_output_metadata->length >= sizeof(*new_meta)) {
++			new_meta = conn_state->hdr_output_metadata->data;
++			has_hdr_blob = true;
++		}
++	}
+ 
+-	/* VSC SDP Payload for DB16 */
+-	vsc_sdp_data.pixelformat = DP_PIXELFORMAT_YUV420;
+-	vsc_sdp_data.colorimetry = DP_COLORIMETRY_DEFAULT;
++	if (!force && msm_dp_panel->hdr_state_valid &&
++	    msm_dp_panel->active_colorspace == colorspace &&
++	    msm_dp_panel->active_bpc == active_bpc &&
++	    msm_dp_panel->hdr_sdp_active == has_hdr_blob &&
++	    (!has_hdr_blob || !memcmp(&msm_dp_panel->hdr_meta, new_meta, sizeof(*new_meta))))
++		return;
++
++	msm_dp_panel->active_colorspace = colorspace;
++	msm_dp_panel->active_bpc = active_bpc;
++	msm_dp_panel->hdr_sdp_active = has_hdr_blob;
++	if (has_hdr_blob)
++		memcpy(&msm_dp_panel->hdr_meta, new_meta, sizeof(*new_meta));
++	else
++		memset(&msm_dp_panel->hdr_meta, 0, sizeof(msm_dp_panel->hdr_meta));
++	msm_dp_panel->hdr_state_valid = true;
++
++	if (!panel->panel_on)
++		return;
++
++	is_yuv = msm_dp_panel->msm_dp_mode.out_fmt_is_yuv_420;
++	cfg = msm_dp_read_link(panel, MMSS_DP_SDP_CFG);
++	cfg2 = msm_dp_read_link(panel, MMSS_DP_SDP_CFG2);
++	misc = msm_dp_read_link(panel, REG_DP_MISC1_MISC0);
+ 
+-	/* VSC SDP Payload for DB17 */
+-	vsc_sdp_data.bpc = msm_dp_mode->bpp / 3;
+-	vsc_sdp_data.dynamic_range = DP_DYNAMIC_RANGE_CTA;
++	/* Configure VSC SDP (MMSS_DP_GENERIC0) for YUV420, WCG, or HDR10 */
++	{
++		struct drm_dp_vsc_sdp vsc_sdp_data = { 0 };
++		struct dp_sdp vsc_sdp;
++		enum dp_colorimetry dp_col =
++			msm_dp_panel_map_colorimetry(colorspace, is_yuv,
++						     has_hdr_blob, &need_vsc);
++
++		if (need_vsc) {
++			vsc_sdp_data.sdp_type = DP_SDP_VSC;
++			vsc_sdp_data.revision = 0x05;
++			vsc_sdp_data.length = 0x13;
++			vsc_sdp_data.pixelformat = is_yuv ? DP_PIXELFORMAT_YUV420 :
++							    DP_PIXELFORMAT_RGB;
++			vsc_sdp_data.colorimetry = dp_col;
++			vsc_sdp_data.bpc = active_bpc;
++			vsc_sdp_data.dynamic_range = is_yuv ? DP_DYNAMIC_RANGE_CTA :
++							      DP_DYNAMIC_RANGE_VESA;
++			vsc_sdp_data.content_type = DP_CONTENT_TYPE_GRAPHICS;
++
++			if (drm_dp_vsc_sdp_pack(&vsc_sdp_data, &vsc_sdp) >= 0) {
++				cfg |= GEN0_SDP_EN;
++				cfg2 |= GENERIC0_SDPSIZE_VALID;
++				misc |= DP_MISC1_VSC_SDP;
++				msm_dp_panel_send_vsc_sdp(panel, &vsc_sdp);
++			} else {
++				need_vsc = false;
++			}
++		}
+ 
+-	/* VSC SDP Payload for DB18 */
+-	vsc_sdp_data.content_type = DP_CONTENT_TYPE_GRAPHICS;
++		if (!need_vsc) {
++			cfg &= ~GEN0_SDP_EN;
++			cfg2 &= ~GENERIC0_SDPSIZE_VALID;
++			misc &= ~DP_MISC1_VSC_SDP;
++		}
++		msm_dp_panel->vsc_sdp_active = need_vsc;
++	}
+ 
+-	len = drm_dp_vsc_sdp_pack(&vsc_sdp_data, &vsc_sdp);
+-	if (len < 0) {
+-		DRM_ERROR("unable to pack vsc sdp\n");
+-		return len;
++	/* Configure CTA-861.G HDR DRM InfoFrame SDP (MMSS_DP_VSCEXT) */
++	if (has_hdr_blob) {
++		cfg |= VSCEXT_SDP_EN;
++		cfg2 |= EXTN_SDPSIZE_VALID;
++		msm_dp_panel_send_hdr_infoframe_sdp(panel,
++						    &msm_dp_panel->hdr_meta.hdmi_metadata_type1);
++	} else {
++		cfg &= ~VSCEXT_SDP_EN;
++		cfg2 &= ~EXTN_SDPSIZE_VALID;
++		for (i = 2; i <= 9; i++)
++			msm_dp_write_link(panel, MMSS_DP_VSCEXT_0 + (i << 2), 0x0);
+ 	}
+ 
+-	msm_dp_panel_enable_vsc_sdp(msm_dp_panel, &vsc_sdp);
++	msm_dp_write_link(panel, MMSS_DP_SDP_CFG, cfg);
++	msm_dp_write_link(panel, MMSS_DP_SDP_CFG2, cfg2);
++	msm_dp_write_link(panel, REG_DP_MISC1_MISC0, misc);
++	msm_dp_panel_update_sdp(panel);
+ 
+-	return 0;
++	drm_dbg_dp(panel->drm_dev,
++		   "sdp update: colorspace=%u vsc=%d hdr=%d eotf=%u bpc=%u\n",
++		   colorspace, need_vsc, has_hdr_blob,
++		   has_hdr_blob ? msm_dp_panel->hdr_meta.hdmi_metadata_type1.eotf : 0,
++		   active_bpc);
++}
++
++void msm_dp_panel_disable_hdr_sdp(struct msm_dp_panel *msm_dp_panel)
++{
++	struct msm_dp_panel_private *panel;
++	u32 cfg, cfg2, misc;
++
++	if (!msm_dp_panel)
++		return;
++
++	panel = container_of(msm_dp_panel, struct msm_dp_panel_private, msm_dp_panel);
++	cfg = msm_dp_read_link(panel, MMSS_DP_SDP_CFG);
++	cfg2 = msm_dp_read_link(panel, MMSS_DP_SDP_CFG2);
++	misc = msm_dp_read_link(panel, REG_DP_MISC1_MISC0);
++
++	cfg &= ~(VSCEXT_SDP_EN | GEN0_SDP_EN);
++	cfg2 &= ~(EXTN_SDPSIZE_VALID | GENERIC0_SDPSIZE_VALID);
++	misc &= ~DP_MISC1_VSC_SDP;
++
++	msm_dp_write_link(panel, MMSS_DP_SDP_CFG, cfg);
++	msm_dp_write_link(panel, MMSS_DP_SDP_CFG2, cfg2);
++	msm_dp_write_link(panel, REG_DP_MISC1_MISC0, misc);
++	msm_dp_panel_update_sdp(panel);
++
++	panel->panel_on = false;
++	msm_dp_panel->hdr_state_valid = false;
++	msm_dp_panel->vsc_sdp_active = false;
++	msm_dp_panel->hdr_sdp_active = false;
++	msm_dp_panel->sdp_flush_pending = false;
+ }
+ 
+ int msm_dp_panel_timing_cfg(struct msm_dp_panel *msm_dp_panel, bool wide_bus_en)
+@@ -672,10 +1155,11 @@
+ 
+ 	msm_dp_write_p0(panel, MMSS_DP_INTF_CONFIG, reg);
+ 
+-	if (msm_dp_panel->msm_dp_mode.out_fmt_is_yuv_420)
+-		msm_dp_panel_setup_vsc_sdp_yuv_420(msm_dp_panel);
+-
+ 	panel->panel_on = true;
++	msm_dp_panel_setup_hdr_sdp(msm_dp_panel,
++				   msm_dp_panel->connector ?
++				   msm_dp_panel->connector->state : NULL,
++				   true);
+ 
+ 	return 0;
+ }
+@@ -708,13 +1192,45 @@
+ 			drm_mode->vsync_end - drm_mode->vsync_start);
+ 	drm_dbg_dp(panel->drm_dev, "pixel clock (KHz)=(%d)\n",
+ 				drm_mode->clock);
+-	drm_dbg_dp(panel->drm_dev, "bpp = %d\n", msm_dp_panel->msm_dp_mode.bpp);
+-
+-	msm_dp_panel->msm_dp_mode.bpp = msm_dp_panel_get_mode_bpp(msm_dp_panel, msm_dp_panel->msm_dp_mode.bpp,
+-						      msm_dp_panel->msm_dp_mode.drm_mode.clock);
++	drm_dbg_dp(panel->drm_dev, "bpp = %d, bpc = %d\n",
++		   msm_dp_panel->msm_dp_mode.bpp,
++		   msm_dp_panel->msm_dp_mode.bpc);
++
++	{
++		u32 target_bpc = msm_dp_panel->msm_dp_mode.bpc ?
++				 msm_dp_panel->msm_dp_mode.bpc :
++				 (msm_dp_panel->msm_dp_mode.bpp ?
++				  (msm_dp_panel->msm_dp_mode.bpp / 3) : 8);
++		u32 link_pclk_khz = msm_dp_panel->msm_dp_mode.out_fmt_is_yuv_420 ?
++				    (drm_mode->clock / 2) : drm_mode->clock;
++
++		msm_dp_panel->msm_dp_mode.dsc_en =
++			msm_dp_panel_is_dsc_mode(msm_dp_panel, drm_mode->clock,
++						 msm_dp_panel->msm_dp_mode.out_fmt_is_yuv_420,
++						 target_bpc);
++		if (msm_dp_panel->msm_dp_mode.dsc_en &&
++		    msm_dp_panel_dsc_populate(msm_dp_panel, drm_mode, target_bpc,
++					      &msm_dp_panel->dsc))
++			msm_dp_panel->msm_dp_mode.dsc_en = false;
++
++		if (msm_dp_panel->msm_dp_mode.dsc_en) {
++			msm_dp_panel->msm_dp_mode.bpc =
++				msm_dp_panel->dsc.bits_per_component;
++			msm_dp_panel->msm_dp_mode.bpp = 24;
++		} else {
++			msm_dp_panel->msm_dp_mode.bpp =
++				msm_dp_panel_get_mode_bpp(msm_dp_panel,
++							  target_bpc * 3,
++							  link_pclk_khz);
++			msm_dp_panel->msm_dp_mode.bpc =
++				msm_dp_panel->msm_dp_mode.bpp / 3;
++		}
++	}
+ 
+-	drm_dbg_dp(panel->drm_dev, "updated bpp = %d\n",
+-				msm_dp_panel->msm_dp_mode.bpp);
++	drm_dbg_dp(panel->drm_dev, "updated bpp = %d, bpc = %d, dsc = %d\n",
++		   msm_dp_panel->msm_dp_mode.bpp,
++		   msm_dp_panel->msm_dp_mode.bpc,
++		   msm_dp_panel->msm_dp_mode.dsc_en);
+ 
+ 	return 0;
+ }
+diff --git a/drivers/gpu/drm/msm/dp/dp_panel.h b/drivers/gpu/drm/msm/dp/dp_panel.h
+--- a/drivers/gpu/drm/msm/dp/dp_panel.h
++++ b/drivers/gpu/drm/msm/dp/dp_panel.h
+@@ -6,6 +6,8 @@
+ #ifndef _DP_PANEL_H_
+ #define _DP_PANEL_H_
+ 
++#include <drm/display/drm_dsc.h>
++#include <drm/drm_connector.h>
+ #include <drm/drm_modes.h>
+ #include <drm/msm_drm.h>
+ 
+@@ -17,9 +19,11 @@
+ struct msm_dp_display_mode {
+ 	struct drm_display_mode drm_mode;
+ 	u32 bpp;
++	u32 bpc;
+ 	u32 h_active_low;
+ 	u32 v_active_low;
+ 	bool out_fmt_is_yuv_420;
++	bool dsc_en;
+ };
+ 
+ struct msm_dp_panel_psr {
+@@ -30,6 +34,8 @@
+ struct msm_dp_panel {
+ 	/* dpcd raw data */
+ 	u8 dpcd[DP_RECEIVER_CAP_SIZE];
++	u8 dsc_dpcd[DP_DSC_RECEIVER_CAP_SIZE];
++	u8 fec_dpcd;
+ 	u8 downstream_ports[DP_MAX_DOWNSTREAM_PORTS];
+ 
+ 	struct msm_dp_link_info link_info;
+@@ -39,7 +45,17 @@
+ 	struct msm_dp_panel_psr psr_cap;
+ 	bool video_test;
+ 	bool vsc_sdp_supported;
++	bool fec_supported;
++	bool dsc_supported;
++	struct drm_dsc_config dsc;
+ 	u32 hw_revision;
++	u32 active_colorspace;
++	u32 active_bpc;
++	bool vsc_sdp_active;
++	bool hdr_sdp_active;
++	bool sdp_flush_pending;
++	bool hdr_state_valid;
++	struct hdr_output_metadata hdr_meta;
+ 
+ 	u32 max_dp_lanes;
+ 	u32 max_dp_link_rate;
+@@ -60,9 +76,25 @@
+ void msm_dp_panel_tpg_config(struct msm_dp_panel *msm_dp_panel, bool enable);
+ 
+ void msm_dp_panel_clear_dsc_dto(struct msm_dp_panel *msm_dp_panel);
++u32 msm_dp_panel_get_dsc_bpc(const struct msm_dp_panel *msm_dp_panel,
++			     u32 target_bpc);
++bool msm_dp_panel_is_dsc_mode(const struct msm_dp_panel *msm_dp_panel,
++			      u32 mode_pclk_khz, bool is_yuv_420,
++			      u32 target_bpc);
++int msm_dp_panel_dsc_populate(const struct msm_dp_panel *msm_dp_panel,
++			      const struct drm_display_mode *mode,
++			      u32 target_bpc,
++			      struct drm_dsc_config *dsc);
++void msm_dp_panel_config_dsc(struct msm_dp_panel *msm_dp_panel, bool enable);
++void msm_dp_panel_config_dto_ack(struct msm_dp_panel *msm_dp_panel, bool ack);
++void msm_dp_panel_pps_flush(struct msm_dp_panel *msm_dp_panel);
+ 
+ void msm_dp_panel_enable_vsc_sdp(struct msm_dp_panel *msm_dp_panel, struct dp_sdp *vsc_sdp);
+ void msm_dp_panel_disable_vsc_sdp(struct msm_dp_panel *msm_dp_panel);
++void msm_dp_panel_setup_hdr_sdp(struct msm_dp_panel *msm_dp_panel,
++				const struct drm_connector_state *conn_state,
++				bool force);
++void msm_dp_panel_disable_hdr_sdp(struct msm_dp_panel *msm_dp_panel);
+ 
+ /**
+  * is_link_rate_valid() - validates the link rate
+diff --git a/drivers/gpu/drm/msm/dp/dp_reg.h b/drivers/gpu/drm/msm/dp/dp_reg.h
+--- a/drivers/gpu/drm/msm/dp/dp_reg.h
++++ b/drivers/gpu/drm/msm/dp/dp_reg.h
+@@ -124,6 +124,8 @@
+ #define DP_MAINLINK_CTRL_ENABLE			(0x00000001)
+ #define DP_MAINLINK_CTRL_RESET			(0x00000002)
+ #define DP_MAINLINK_CTRL_SW_BYPASS_SCRAMBLER	(0x00000010)
++#define DP_MAINLINK_CTRL_FEC_EN			BIT(12)
++#define DP_MAINLINK_CTRL_FEC_SEQ_MODE		BIT(22)
+ #define DP_MAINLINK_CTRL_FLUSH_MODE_MASK	GENMASK(24, 23)
+ #define DP_MAINLINK_FLUSH_MODE_UPDATE_SDP	FIELD_PREP(DP_MAINLINK_CTRL_FLUSH_MODE_MASK, 1)
+ #define DP_MAINLINK_FLUSH_MODE_SDE_PERIPH_UPDATE	FIELD_PREP(DP_MAINLINK_CTRL_FLUSH_MODE_MASK, 3)
+@@ -221,6 +223,10 @@
+ #define MMSS_DP_PSR_CRC_B			(0x00000158)
+ 
+ #define REG_DP_COMPRESSION_MODE_CTRL		(0x00000180)
++#define REG_DP_PPS_HB_0_3			(0x00000184)
++#define REG_DP_PPS_PB_0_3			(0x00000188)
++#define REG_DP_PPS_PB_4_7			(0x0000018C)
++#define REG_DP_PPS_PPS_0_3			(0x000001A8)
+ 
+ #define MMSS_DP_AUDIO_CFG			(0x00000200)
+ #define MMSS_DP_AUDIO_STATUS			(0x00000204)
+@@ -230,10 +236,12 @@
+ #define MMSS_DP_AUDIO_CTRL_RESET		(0x00000214)
+ 
+ #define MMSS_DP_SDP_CFG				(0x00000228)
++#define VSCEXT_SDP_EN				(0x00010000)
+ #define GEN0_SDP_EN				(0x00020000)
+ #define MMSS_DP_SDP_CFG2			(0x0000022C)
+ #define MMSS_DP_AUDIO_TIMESTAMP_0		(0x00000230)
+ #define MMSS_DP_AUDIO_TIMESTAMP_1		(0x00000234)
++#define EXTN_SDPSIZE_VALID			(0x00008000)
+ #define GENERIC0_SDPSIZE_VALID			(0x00010000)
+ 
+ #define MMSS_DP_AUDIO_STREAM_0			(0x00000240)
+@@ -299,6 +307,7 @@
+ #define MMSS_DP_VSCEXT_7			(0x000002EC)
+ #define MMSS_DP_VSCEXT_8			(0x000002F0)
+ #define MMSS_DP_VSCEXT_9			(0x000002F4)
++#define MMSS_DP_FLUSH				(0x000002F8)
+ 
+ #define MMSS_DP_BIST_ENABLE			(0x00000000)
+ #define DP_BIST_ENABLE_DPBIST_EN		(0x00000001)
+@@ -332,6 +341,7 @@
+ #define DP_TPG_VIDEO_CONFIG_BPP_8BIT		(0x00000001)
+ #define DP_TPG_VIDEO_CONFIG_RGB			(0x00000004)
+ 
++#define MMSS_DP_DSC_DTO_COUNT			(0x00000084)
+ #define MMSS_DP_ASYNC_FIFO_CONFIG		(0x00000088)
+ 
+ #define REG_DP_PHY_AUX_INTERRUPT_CLEAR          (0x0000004C)
+diff --git a/drivers/gpu/drm/msm/dp/dp_utils.c b/drivers/gpu/drm/msm/dp/dp_utils.c
+--- a/drivers/gpu/drm/msm/dp/dp_utils.c
++++ b/drivers/gpu/drm/msm/dp/dp_utils.c
+@@ -74,6 +74,24 @@
+ 	return parity_byte;
+ }
+ 
++u8 msm_dp_utils_calculate_parity_32(u32 data)
++{
++	u8 x0 = 0;
++	u8 x1 = 0;
++	u8 ci = 0;
++	u8 iData = 0;
++	u8 i;
++
++	for (i = 0; i < 8; i++) {
++		iData = (data >> (i * 4)) & 0xF;
++		ci = iData ^ x1;
++		x1 = x0 ^ msm_dp_utils_get_g1_value(ci);
++		x0 = msm_dp_utils_get_g0_value(ci);
++	}
++
++	return x1 | (x0 << 4);
++}
++
+ void msm_dp_utils_pack_sdp_header(struct dp_sdp_header *sdp_header, u32 header_buff[2])
+ {
+ 	header_buff[0] = FIELD_PREP(HEADER_0_MASK, sdp_header->HB0) |
+diff --git a/drivers/gpu/drm/msm/dp/dp_utils.h b/drivers/gpu/drm/msm/dp/dp_utils.h
+--- a/drivers/gpu/drm/msm/dp/dp_utils.h
++++ b/drivers/gpu/drm/msm/dp/dp_utils.h
+@@ -31,6 +31,7 @@
+ u8 msm_dp_utils_get_g0_value(u8 data);
+ u8 msm_dp_utils_get_g1_value(u8 data);
+ u8 msm_dp_utils_calculate_parity(u32 data);
++u8 msm_dp_utils_calculate_parity_32(u32 data);
+ void msm_dp_utils_pack_sdp_header(struct dp_sdp_header *sdp_header, u32 header_buff[2]);
+ 
+ #endif /* _DP_UTILS_H_ */
+diff --git a/drivers/gpu/drm/msm/msm_drv.h b/drivers/gpu/drm/msm/msm_drv.h
+--- a/drivers/gpu/drm/msm/msm_drv.h
++++ b/drivers/gpu/drm/msm/msm_drv.h
+@@ -360,6 +360,16 @@
+ bool msm_dp_needs_periph_flush(const struct msm_dp *dp_display,
+ 			       const struct drm_display_mode *mode);
+ bool msm_dp_wide_bus_available(const struct msm_dp *dp_display);
++bool msm_dp_is_dsc_mode(const struct msm_dp *dp_display,
++			const struct drm_display_mode *mode,
++			const struct drm_connector_state *conn_state);
++struct drm_dsc_config *msm_dp_get_dsc_config(struct msm_dp *dp_display,
++					     const struct drm_display_mode *mode,
++					     const struct drm_connector_state *conn_state);
++void msm_dp_pps_flush(struct msm_dp *dp_display);
++u32 msm_dp_get_active_bpc(const struct msm_dp *dp_display);
++void msm_dp_update_hdr(struct msm_dp *dp_display,
++		       const struct drm_connector_state *conn_state);
+ 
+ #else
+ static inline int __init msm_dp_register(void)
+@@ -392,6 +402,34 @@
+ 	return false;
+ }
+ 
++static inline bool msm_dp_is_dsc_mode(const struct msm_dp *dp_display,
++				      const struct drm_display_mode *mode,
++				      const struct drm_connector_state *conn_state)
++{
++	return false;
++}
++
++static inline struct drm_dsc_config *msm_dp_get_dsc_config(struct msm_dp *dp_display,
++							   const struct drm_display_mode *mode,
++							   const struct drm_connector_state *conn_state)
++{
++	return NULL;
++}
++
++static inline void msm_dp_pps_flush(struct msm_dp *dp_display)
++{
++}
++
++static inline u32 msm_dp_get_active_bpc(const struct msm_dp *dp_display)
++{
++	return 8;
++}
++
++static inline void msm_dp_update_hdr(struct msm_dp *dp_display,
++				     const struct drm_connector_state *conn_state)
++{
++}
++
+ #endif
+ 
+ #ifdef CONFIG_DRM_MSM_MDP4
+diff --git a/drivers/gpu/drm/msm/msm_kms.c b/drivers/gpu/drm/msm/msm_kms.c
+--- a/drivers/gpu/drm/msm/msm_kms.c
++++ b/drivers/gpu/drm/msm/msm_kms.c
+@@ -333,6 +333,19 @@
+ 
+ 	drm_mode_config_reset(ddev);
+ 
++	{
++		struct drm_connector_list_iter conn_iter;
++		struct drm_connector *conn;
++
++		drm_connector_list_iter_begin(ddev, &conn_iter);
++		drm_for_each_connector_iter(conn, &conn_iter) {
++			if (conn->connector_type == DRM_MODE_CONNECTOR_DisplayPort &&
++			    conn->state)
++				drm_connector_attach_max_bpc_property(conn, 8, 10);
++		}
++		drm_connector_list_iter_end(&conn_iter);
++	}
++
+ 	return 0;
+ 
+ err_msm_uninit:

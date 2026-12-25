@@ -1,0 +1,62 @@
+From: Lenovo TB-J716F Linux 6.18 LTS Port <j716f@localhost>
+Subject: [PATCH 23/24] clk: qcom: dispcc-sm8250 & drm/msm/dp & arm64: dts: unlock MMCX TURBO 600 MHz MDP clock and native 4K@120Hz DP
+
+- clk: qcom: dispcc-sm8250:
+  * Add factory disp_cc_pll1 VCO frequencies 552 MHz (NOM_L1), 600 MHz (TURBO),
+    and 690 MHz (TURBO_L1) to ftbl_disp_cc_mdss_mdp_clk_src so DPU 6.0 scales
+    past 460 MHz NOM for high-refresh dual-display 4K composition.
+- arm64: dts: qcom: sm8250-lenovo-j716f:
+  * Add opp-552000000 (rpmhpd_opp_nom_l1) and opp-600000000 (rpmhpd_opp_turbo)
+    to &mdp_opp_table, raising dual-LM uncompressed pixel throughput up to
+    1.20 Gpix/s for native uncompressed 3840x2160@120Hz CVT-RB (1056.48 MHz,
+    528.24 MHz Widebus dp_pixel_clk).
+- drm/msm/dp: dp_panel:
+  * Uncap synthesized 3840x2160@100Hz CVT-RBv2 timing to its full 880.40 MHz
+    pixel clock now that MDP_CLK scales above 460 MHz.
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-lenovo-j716f.dts b/arch/arm64/boot/dts/qcom/sm8250-lenovo-j716f.dts
+--- a/arch/arm64/boot/dts/qcom/sm8250-lenovo-j716f.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-lenovo-j716f.dts
+@@ -2668,3 +2668,15 @@
+ 		opp-peak-kBps = <8368000 51609600>;
+ 	};
+ };
++
++&mdp_opp_table {
++	opp-552000000 {
++		opp-hz = /bits/ 64 <552000000>;
++		required-opps = <&rpmhpd_opp_nom_l1>;
++	};
++
++	opp-600000000 {
++		opp-hz = /bits/ 64 <600000000>;
++		required-opps = <&rpmhpd_opp_turbo>;
++	};
++};
+diff --git a/drivers/clk/qcom/dispcc-sm8250.c b/drivers/clk/qcom/dispcc-sm8250.c
+--- a/drivers/clk/qcom/dispcc-sm8250.c
++++ b/drivers/clk/qcom/dispcc-sm8250.c
+@@ -552,6 +552,9 @@
+ 	F(300000000, P_DISP_CC_PLL1_OUT_MAIN, 2, 0, 0),
+ 	F(345000000, P_DISP_CC_PLL0_OUT_MAIN, 4, 0, 0),
+ 	F(460000000, P_DISP_CC_PLL0_OUT_MAIN, 3, 0, 0),
++	F(552000000, P_DISP_CC_PLL0_OUT_MAIN, 2.5, 0, 0),
++	F(600000000, P_DISP_CC_PLL1_OUT_MAIN, 1, 0, 0),
++	F(690000000, P_DISP_CC_PLL0_OUT_MAIN, 2, 0, 0),
+ 	{ }
+ };
+ 
+diff --git a/drivers/gpu/drm/msm/dp/dp_panel.c b/drivers/gpu/drm/msm/dp/dp_panel.c
+--- a/drivers/gpu/drm/msm/dp/dp_panel.c
++++ b/drivers/gpu/drm/msm/dp/dp_panel.c
+@@ -297,10 +297,6 @@
+ 		u32 pclk = DIV_ROUND_CLOSEST_ULL(total_px * target_vrefresh[i],
+ 						 1000);
+ 
+-		/* Clamp 100Hz target inside SM8250 460 MHz dual-LM 876.19 MHz cap */
+-		if (pclk > 876000)
+-			pclk = 876000;
+-
+ 		mode = drm_mode_duplicate(connector->dev, tmpl);
+ 		if (!mode)
+ 			continue;

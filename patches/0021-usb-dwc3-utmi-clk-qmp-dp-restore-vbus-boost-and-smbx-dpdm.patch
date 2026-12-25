@@ -1,0 +1,852 @@
+From: Lenovo TB-J716F Linux 6.18 LTS Port <j716f@localhost>
+Subject: [PATCH 21/21] usb: dwc3-qcom & phy-qmp-combo & power: j716f: fix 4-lane DP USB 2.0 dock, post-DP peripheral restore, and OTG 5V boost
+
+- usb: dwc3: dwc3-qcom-legacy & phy-qcom-qmp-combo:
+  * Switch QSCRATCH_GENERAL_CFG to PIPE_UTMI_CLK_SEL | PIPE3_PHYSTATUS_SW
+    (gated by PIPE_UTMI_CLK_DIS) before disabling gcc_usb3_prim_phy_pipe_clk
+    in 4-lane DP Alt-Mode (QMPPHY_MODE_DP_ONLY), and restore hardware PIPE
+    clock after USB3 PCS PHYSTATUS lock in USB3_ONLY / USB3DP modes. Adds
+    snps,dis_u3_susphy_quirk on &usb_1_dwc3 and restores QSCRATCH state across
+    s2idle resume, eliminating xHCI usb1-port1 connect-debounce timeouts on
+    4-lane DP + USB 2.0 docks and post-DP dwc3 ep0out / s2idle -EAGAIN failures.
+  * Track pending_mode, pending_orientation, and usb_powered in struct qmp_combo
+    without mutating phy-core's usb_init_count, eliminating pipe_clk double-disable
+    warnings and replaying deferred DP_ONLY -> USB3_ONLY mux transitions inside
+    qmp_combo_dp_power_off() after DRM tears down the DP link on cable unplug.
+- regulator: qcom_usb_vbus & power: supply: qcom_smbx & arm64: dts:
+  * Share PM8150B GPIO 2 (qcom,boost_en) via refcounted vdd_5v_boost fixed
+    regulator across &pm8150b_vbus (vin-supply) and &pm8150b_charger
+    (pogo-boost-supply with pogo-det hotplug IRQ) so unpowered Type-C OTG hubs
+    and Lenovo Pogo keyboards atomically share the 5V boost rail.
+  * Disable HVDCP QC2.0/3.0 D+/D- pulsing and periodic 1s CMD_APSD reruns on
+    PM8150B (SMB5) while preserving BC1.2 initial detection and USB-PD 5V/9V
+    charging over CC so USB 2.0 Host enumeration on PD-powered docks is clean.
+- power: supply: qcom_smbx:
+  * Program SMB5_USBIN_ADAPTER_ALLOW_5V_TO_12V (0x1360 = 0x0c) bracketed by
+    USBIN_SUSPEND, set 4.20A FAST_CHARGE_CURRENT_CFG (0x1061) & TCPM PD clamp,
+    decode SMB5 3-bit charger status (0..7), gate IIO reads on usb_online,
+    and enable periodic AICL rerun & full JEITA_EN_MASK for 27W (9V/3A) docks.
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-lenovo-j716f.dts b/arch/arm64/boot/dts/qcom/sm8250-lenovo-j716f.dts
+--- a/arch/arm64/boot/dts/qcom/sm8250-lenovo-j716f.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-lenovo-j716f.dts
+@@ -50,6 +50,18 @@
+ 	 * Stock DT: IRQ 23, reset 22, external enable 100, RPMh ldoc10.
+ 	 * The reset line is physically active-low: low for 3 ms, then high.
+ 	 */
++	vdd_5v_boost: regulator-5v-boost {
++		/* Shared 5V boost enable (qcom,boost_en = PM8150B GPIO 2) for Type-C OTG VBUS & Pogo keyboard */
++		compatible = "regulator-fixed";
++		regulator-name = "vdd_5v_boost";
++		regulator-min-microvolt = <5000000>;
++		regulator-max-microvolt = <5000000>;
++		vin-supply = <&vph_pwr>;
++		gpio = <&pm8150b_gpios 2 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		startup-delay-us = <2000>;
++	};
++
+ 	vdd_tof: regulator-vdd-tof {
+ 		compatible = "regulator-fixed";
+ 		regulator-name = "vdd_tof";
+@@ -2411,6 +2423,7 @@
+ 	dr_mode = "otg";
+ 	usb-role-switch;
+ 	role-switch-default-mode = "peripheral";
++	snps,dis_u3_susphy_quirk;
+ };
+ 
+ &usb_1_dwc3_hs_out {
+@@ -2568,6 +2581,7 @@
+ &pm8150b_vbus {
+ 	regulator-min-microamp = <500000>;
+ 	regulator-max-microamp = <3000000>;
++	vin-supply = <&vdd_5v_boost>;
+ 	status = "okay";
+ };
+ 
+@@ -2612,7 +2626,7 @@
+ 	power-supplies = <&pm8150b_typec>;
+ 	pogo-pwr-gpios = <&tlmm 25 GPIO_ACTIVE_HIGH>;
+ 	pogo-en-gpios = <&tlmm 65 GPIO_ACTIVE_HIGH>;
+-	pogo-boost-gpios = <&pm8150b_gpios 2 GPIO_ACTIVE_HIGH>;
++	pogo-boost-supply = <&vdd_5v_boost>;
+ 	pogo-det-gpios = <&tlmm 24 GPIO_ACTIVE_LOW>;
+ 	pinctrl-names = "default";
+ 	pinctrl-0 = <&mcu_pwr_default &pogo_en_default &pogo_det_default>;
+diff --git a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+@@ -2272,10 +2272,12 @@
+ 	struct mutex phy_mutex;
+ 	int init_count;
+ 	enum qmpphy_mode qmpphy_mode;
++	enum qmpphy_mode pending_mode;
+ 
+ 	struct phy *usb_phy;
+ 	enum phy_mode phy_mode;
+ 	unsigned int usb_init_count;
++	bool usb_powered;
+ 
+ 	struct phy *dp_phy;
+ 	unsigned int dp_aux_cfg;
+@@ -2289,10 +2291,20 @@
+ 
+ 	struct typec_switch_dev *sw;
+ 	enum typec_orientation orientation;
++	enum typec_orientation pending_orientation;
+ 
+ 	struct typec_mux_dev *mux;
+ };
+ 
++#if IS_REACHABLE(CONFIG_USB_DWC3_QCOM)
++extern void dwc3_qcom_legacy_set_utmi_clk(bool use_utmi);
++#else
++static inline void dwc3_qcom_legacy_set_utmi_clk(bool use_utmi) {}
++#endif
++
++static void qmp_combo_apply_mode_locked(struct qmp_combo *qmp,
++					enum qmpphy_mode new_mode);
++
+ static void qmp_v3_dp_aux_init(struct qmp_combo *qmp);
+ static void qmp_v3_configure_dp_tx(struct qmp_combo *qmp);
+ static int qmp_v3_configure_dp_clocks(struct qmp_combo *qmp);
+@@ -3790,6 +3802,12 @@
+ 
+ 	qmp->dp_powered_on = false;
+ 
++	if (qmp->pending_mode != qmp->qmpphy_mode ||
++	    qmp->pending_orientation != qmp->orientation) {
++		qmp->orientation = qmp->pending_orientation;
++		qmp_combo_apply_mode_locked(qmp, qmp->pending_mode);
++	}
++
+ 	mutex_unlock(&qmp->phy_mutex);
+ 
+ 	return 0;
+@@ -3810,6 +3828,11 @@
+ 	unsigned int val;
+ 	int ret;
+ 
++	if (qmp->usb_powered) {
++		dwc3_qcom_legacy_set_utmi_clk(false);
++		return 0;
++	}
++
+ 	qmp_configure(qmp->dev, serdes, cfg->serdes_tbl, cfg->serdes_tbl_num);
+ 
+ 	ret = clk_prepare_enable(qmp->pipe_clk);
+@@ -3850,6 +3873,9 @@
+ 		goto err_disable_pipe_clk;
+ 	}
+ 
++	qmp->usb_powered = true;
++	dwc3_qcom_legacy_set_utmi_clk(false);
++
+ 	return 0;
+ 
+ err_disable_pipe_clk:
+@@ -3863,6 +3889,12 @@
+ 	struct qmp_combo *qmp = phy_get_drvdata(phy);
+ 	const struct qmp_phy_cfg *cfg = qmp->cfg;
+ 
++	/* Switch DWC3 to UTMI clock before gating pipe_clk */
++	dwc3_qcom_legacy_set_utmi_clk(true);
++
++	if (!qmp->usb_powered)
++		return 0;
++
+ 	clk_disable_unprepare(qmp->pipe_clk);
+ 
+ 	/* PHY reset */
+@@ -3876,6 +3908,8 @@
+ 	qphy_clrbits(qmp->pcs, cfg->regs[QPHY_PCS_POWER_DOWN_CONTROL],
+ 			SW_PWRDN);
+ 
++	qmp->usb_powered = false;
++
+ 	return 0;
+ }
+ 
+@@ -3889,10 +3923,14 @@
+ 	if (ret)
+ 		goto out_unlock;
+ 
+-	ret = qmp_combo_usb_power_on(phy);
+-	if (ret) {
+-		qmp_combo_com_exit(qmp, false);
+-		goto out_unlock;
++	if (qmp->qmpphy_mode == QMPPHY_MODE_DP_ONLY) {
++		dwc3_qcom_legacy_set_utmi_clk(true);
++	} else {
++		ret = qmp_combo_usb_power_on(phy);
++		if (ret) {
++			qmp_combo_com_exit(qmp, false);
++			goto out_unlock;
++		}
+ 	}
+ 
+ 	qmp->usb_init_count++;
+@@ -3916,13 +3954,53 @@
+ 	if (ret)
+ 		goto out_unlock;
+ 
+-	qmp->usb_init_count--;
++	if (qmp->usb_init_count)
++		qmp->usb_init_count--;
+ 
+ out_unlock:
+ 	mutex_unlock(&qmp->phy_mutex);
+ 	return ret;
+ }
+ 
++static void qmp_combo_apply_mode_locked(struct qmp_combo *qmp,
++					enum qmpphy_mode new_mode)
++{
++	const struct qmp_phy_cfg *cfg = qmp->cfg;
++
++	dev_info(qmp->dev,
++		 "switching qmpphy mode %d -> %d (orient=%d usb_init=%u dp_init=%u)\n",
++		 qmp->qmpphy_mode, new_mode, qmp->orientation,
++		 qmp->usb_init_count, qmp->dp_init_count);
++
++	qmp->qmpphy_mode = new_mode;
++
++	if (!qmp->init_count) {
++		if (new_mode == QMPPHY_MODE_DP_ONLY)
++			dwc3_qcom_legacy_set_utmi_clk(true);
++		return;
++	}
++
++	if (qmp->usb_powered)
++		qmp_combo_usb_power_off(qmp->usb_phy);
++	else if (new_mode == QMPPHY_MODE_DP_ONLY)
++		dwc3_qcom_legacy_set_utmi_clk(true);
++
++	if (qmp->dp_init_count)
++		writel(DP_PHY_PD_CTL_PSR_PWRDN,
++		       qmp->dp_dp_phy + QSERDES_DP_PHY_PD_CTL);
++
++	qmp_combo_com_exit(qmp, true);
++	qmp_combo_com_init(qmp, true);
++
++	if ((new_mode == QMPPHY_MODE_USB3DP ||
++	     new_mode == QMPPHY_MODE_USB3_ONLY) && qmp->usb_init_count)
++		qmp_combo_usb_power_on(qmp->usb_phy);
++
++	if ((new_mode == QMPPHY_MODE_DP_ONLY ||
++	     new_mode == QMPPHY_MODE_USB3DP) && qmp->dp_init_count)
++		cfg->dp_aux_init(qmp);
++}
++
+ static int qmp_combo_usb_set_mode(struct phy *phy, enum phy_mode mode, int submode)
+ {
+ 	struct qmp_combo *qmp = phy_get_drvdata(phy);
+@@ -4366,26 +4444,23 @@
+ 				      enum typec_orientation orientation)
+ {
+ 	struct qmp_combo *qmp = typec_switch_get_drvdata(sw);
+-	const struct qmp_phy_cfg *cfg = qmp->cfg;
+ 
+-	if (orientation == qmp->orientation || orientation == TYPEC_ORIENTATION_NONE)
++	if (orientation == TYPEC_ORIENTATION_NONE)
+ 		return 0;
+ 
+-	mutex_lock(&qmp->phy_mutex);
+-	qmp->orientation = orientation;
++	guard(mutex)(&qmp->phy_mutex);
++	qmp->pending_orientation = orientation;
++	if (orientation == qmp->orientation)
++		return 0;
+ 
+-	if (qmp->init_count) {
+-		if (qmp->usb_init_count)
+-			qmp_combo_usb_power_off(qmp->usb_phy);
+-		qmp_combo_com_exit(qmp, true);
+-
+-		qmp_combo_com_init(qmp, true);
+-		if (qmp->usb_init_count)
+-			qmp_combo_usb_power_on(qmp->usb_phy);
+-		if (qmp->dp_init_count)
+-			cfg->dp_aux_init(qmp);
++	if (qmp->qmpphy_mode != QMPPHY_MODE_USB3_ONLY && qmp->dp_powered_on) {
++		dev_info(qmp->dev, "typec_switch_set: DP PHY active, deferring orientation %d\n",
++			 orientation);
++		return 0;
+ 	}
+-	mutex_unlock(&qmp->phy_mutex);
++
++	qmp->orientation = orientation;
++	qmp_combo_apply_mode_locked(qmp, qmp->qmpphy_mode);
+ 
+ 	return 0;
+ }
+@@ -4393,7 +4468,6 @@
+ static int qmp_combo_typec_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *state)
+ {
+ 	struct qmp_combo *qmp = typec_mux_get_drvdata(mux);
+-	const struct qmp_phy_cfg *cfg = qmp->cfg;
+ 	enum qmpphy_mode new_mode;
+ 	unsigned int svid;
+ 
+@@ -4426,49 +4500,23 @@
+ 		new_mode = QMPPHY_MODE_USB3_ONLY;
+ 	}
+ 
+-	if (new_mode == qmp->qmpphy_mode) {
++	qmp->pending_mode = new_mode;
++
++	if (new_mode == qmp->qmpphy_mode &&
++	    qmp->pending_orientation == qmp->orientation) {
+ 		dev_dbg(qmp->dev, "typec_mux_set: same qmpphy mode, bail out\n");
+ 		return 0;
+ 	}
+ 
+ 	if (qmp->qmpphy_mode != QMPPHY_MODE_USB3_ONLY && qmp->dp_powered_on) {
+-		dev_dbg(qmp->dev, "typec_mux_set: DP PHY is still in use, delaying switch\n");
++		dev_info(qmp->dev,
++			 "typec_mux_set: DP PHY active, deferring mode %d -> %d until dp_power_off\n",
++			 qmp->qmpphy_mode, new_mode);
+ 		return 0;
+ 	}
+ 
+-	dev_dbg(qmp->dev, "typec_mux_set: switching from qmpphy mode %d to %d\n",
+-		qmp->qmpphy_mode, new_mode);
+-
+-	qmp->qmpphy_mode = new_mode;
+-
+-	if (qmp->init_count) {
+-		if (qmp->usb_init_count)
+-			qmp_combo_usb_power_off(qmp->usb_phy);
+-
+-		if (qmp->dp_init_count)
+-			writel(DP_PHY_PD_CTL_PSR_PWRDN, qmp->dp_dp_phy + QSERDES_DP_PHY_PD_CTL);
+-
+-		qmp_combo_com_exit(qmp, true);
+-
+-		/* Now everything's powered down, power up the right PHYs */
+-		qmp_combo_com_init(qmp, true);
+-
+-		if (new_mode == QMPPHY_MODE_DP_ONLY) {
+-			if (qmp->usb_init_count)
+-				qmp->usb_init_count--;
+-		}
+-
+-		if (new_mode == QMPPHY_MODE_USB3DP || new_mode == QMPPHY_MODE_USB3_ONLY) {
+-			qmp_combo_usb_power_on(qmp->usb_phy);
+-			if (!qmp->usb_init_count)
+-				qmp->usb_init_count++;
+-		}
+-
+-		if (new_mode == QMPPHY_MODE_DP_ONLY || new_mode == QMPPHY_MODE_USB3DP) {
+-			if (qmp->dp_init_count)
+-				cfg->dp_aux_init(qmp);
+-		}
+-	}
++	qmp->orientation = qmp->pending_orientation;
++	qmp_combo_apply_mode_locked(qmp, new_mode);
+ 
+ 	return 0;
+ }
+@@ -4720,6 +4768,7 @@
+ 	dev_set_drvdata(dev, qmp);
+ 
+ 	qmp->orientation = TYPEC_ORIENTATION_NORMAL;
++	qmp->pending_orientation = TYPEC_ORIENTATION_NORMAL;
+ 
+ 	qmp->cfg = of_device_get_match_data(dev);
+ 	if (!qmp->cfg)
+@@ -4782,6 +4831,7 @@
+ 	 * check both sub-blocks' init tables for blunders at probe time.
+ 	 */
+ 	qmp->qmpphy_mode = QMPPHY_MODE_USB3DP;
++	qmp->pending_mode = QMPPHY_MODE_USB3DP;
+ 
+ 	qmp->usb_phy = devm_phy_create(dev, usb_np, &qmp_combo_usb_phy_ops);
+ 	if (IS_ERR(qmp->usb_phy)) {
+diff --git a/drivers/power/supply/qcom_smbx.c b/drivers/power/supply/qcom_smbx.c
+--- a/drivers/power/supply/qcom_smbx.c
++++ b/drivers/power/supply/qcom_smbx.c
+@@ -21,6 +21,7 @@
+ #include <linux/pm_wakeirq.h>
+ #include <linux/of.h>
+ #include <linux/power_supply.h>
++#include <linux/regulator/consumer.h>
+ #include <linux/regmap.h>
+ #include <linux/types.h>
+ #include <linux/workqueue.h>
+@@ -194,7 +195,7 @@
+ #define SMB5_BAT_TEMP_STATUS_TOO_HOT_BIT		BIT(3)
+ #define SMB5_BAT_TEMP_STATUS_TOO_COLD_BIT		BIT(2)
+ #define SMB5_CHARGE_RCHG_SOC_THRESHOLD_CFG		0x07D
+-#define SMB5_JEITA_EN_BIT				BIT(0)
++#define SMB5_JEITA_EN_MASK				GENMASK(3, 0)
+ #define SMB5_ICL_STATUS					0x107
+ #define SMB5_AICL_STATUS				0x108
+ #define SMB5_POWER_PATH_STATUS				0x10B
+@@ -202,7 +203,12 @@
+ #define SMB5_USBIN_SUSPEND_BIT				BIT(0)
+ #define SMB5_USBIN_ADAPTER_ALLOW_CFG			0x360
+ #define SMB5_USBIN_ADAPTER_ALLOW_MASK			GENMASK(3, 0)
+-#define SMB5_USBIN_ADAPTER_ALLOW_5V_TO_9V		0x7
++#define SMB5_USBIN_ADAPTER_ALLOW_5V_TO_9V		0x8
++#define SMB5_USBIN_ADAPTER_ALLOW_5V_TO_12V		0xc
++#define SMB5_AICL_CMD					0x644
++#define SMB5_RERUN_AICL_BIT				BIT(0)
++#define SMB5_USBIN_AICL_OPTIONS_CFG			0x380
++#define SMB5_USBIN_AICL_PERIODIC_RERUN_EN_BIT		BIT(4)
+ #define SMB5_BC1P2_SRC_DETECT_BIT			BIT(3)
+ 
+ #define CMD_APSD					0x341
+@@ -379,7 +385,7 @@
+ #define SMB5_FLOAT_VOLTAGE_MIN_UV			3600000
+ #define SMB5_FLOAT_VOLTAGE_MAX_UV			4790000
+ #define SMB5_FLOAT_VOLTAGE_STEP_UV			10000
+-#define SMB5_SAFE_MAX_FCC_UA				3000000
++#define SMB5_SAFE_MAX_FCC_UA				4200000
+ 
+ struct smb_chip_data {
+ 	const char *name;
+@@ -443,6 +449,9 @@
+ 	struct gpio_desc *pogo_pwr_gpio;
+ 	struct gpio_desc *pogo_en_gpio;
+ 	struct gpio_desc *pogo_boost_gpio;
++	struct regulator *pogo_boost_supply;
++	bool pogo_boost_enabled;
++	struct mutex pogo_lock;
+ 	struct gpio_desc *pogo_det_gpio;
+ 	bool no_batt_therm;
+ };
+@@ -508,7 +517,7 @@
+ 	    online.intval &&
+ 	    !power_supply_get_property(tcpm_psy, POWER_SUPPLY_PROP_CURRENT_MAX, &cmax) &&
+ 	    cmax.intval > 0) {
+-		*current_ua = clamp_t(unsigned int, cmax.intval, SDP_CURRENT_UA, 3000000);
++		*current_ua = clamp_t(unsigned int, cmax.intval, SDP_CURRENT_UA, 4200000);
+ 		rc = 0;
+ 	}
+ 
+@@ -601,6 +610,28 @@
+ 
+ 	stat[0] = stat[0] & BATTERY_CHARGER_STATUS_MASK;
+ 
++	if (chip->data->is_smb5) {
++		switch (stat[0]) {
++		case 1: /* SMB5_TRICKLE_CHARGE */
++		case 2: /* SMB5_PRE_CHARGE */
++		case 3: /* SMB5_FULLON_CHARGE */
++		case 4: /* SMB5_TAPER_CHARGE */
++			*val = POWER_SUPPLY_STATUS_CHARGING;
++			return rc;
++		case 0: /* SMB5_INHIBIT_CHARGE */
++		case 5: /* SMB5_TERMINATE_CHARGE */
++			*val = POWER_SUPPLY_STATUS_FULL;
++			return rc;
++		case 6: /* SMB5_PAUSE_CHARGE */
++		case 7: /* SMB5_DISABLE_CHARGE */
++			*val = POWER_SUPPLY_STATUS_NOT_CHARGING;
++			return rc;
++		default:
++			*val = POWER_SUPPLY_STATUS_UNKNOWN;
++			return rc;
++		}
++	}
++
+ 	switch (stat[0]) {
+ 	case TRICKLE_CHARGE:
+ 	case PRE_CHARGE:
+@@ -691,8 +722,9 @@
+ 	}
+ 
+ 	if (rc < 0) {
+-		if (current_ua >= SDP_CURRENT_UA) {
+-			smb_set_current_limit(chip, current_ua);
++		if (chip->data->is_smb5 || current_ua >= SDP_CURRENT_UA) {
++			smb_set_current_limit(chip,
++					      max_t(unsigned int, current_ua, SDP_CURRENT_UA));
+ 			power_supply_changed(chip->chg_psy);
+ 			return;
+ 		}
+@@ -706,10 +738,10 @@
+ 
+ 	switch (charger_type) {
+ 	case POWER_SUPPLY_USB_TYPE_CDP:
+-		current_ua = chip->data->is_smb5 ? 3000000 : CDP_CURRENT_UA;
++		current_ua = chip->data->is_smb5 ? 4200000 : CDP_CURRENT_UA;
+ 		break;
+ 	case POWER_SUPPLY_USB_TYPE_DCP:
+-		current_ua = chip->data->is_smb5 ? 3000000 : DCP_CURRENT_UA;
++		current_ua = chip->data->is_smb5 ? 4200000 : DCP_CURRENT_UA;
+ 		break;
+ 	case POWER_SUPPLY_USB_TYPE_SDP:
+ 	default:
+@@ -724,14 +756,22 @@
+ static int smb_get_iio_chan(struct smb_chip *chip, struct iio_channel *chan,
+ 			     int *val)
+ {
+-	int rc;
++	int rc, usb_online = 0;
+ 	union power_supply_propval status;
+ 
+-	rc = power_supply_get_property(chip->chg_psy, POWER_SUPPLY_PROP_STATUS,
+-				       &status);
+-	if (rc < 0 || status.intval != POWER_SUPPLY_STATUS_CHARGING) {
+-		*val = 0;
+-		return 0;
++	if (chip->data->is_smb5) {
++		rc = smb_get_prop_usb_online(chip, &usb_online);
++		if (rc < 0 || !usb_online) {
++			*val = 0;
++			return 0;
++		}
++	} else {
++		rc = power_supply_get_property(chip->chg_psy, POWER_SUPPLY_PROP_STATUS,
++					       &status);
++		if (rc < 0 || status.intval != POWER_SUPPLY_STATUS_CHARGING) {
++			*val = 0;
++			return 0;
++		}
+ 	}
+ 
+ 	if (IS_ERR(chan)) {
+@@ -1039,18 +1079,28 @@
+ };
+ 
+ static const struct smb_init_register smb5_init_seq[] = {
++	{ .addr = SMB5_USBIN_CMD_IL,
++	  .mask = SMB5_USBIN_SUSPEND_BIT,
++	  .val = SMB5_USBIN_SUSPEND_BIT },
+ 	{ .addr = SMB5_USBIN_ADAPTER_ALLOW_CFG,
+ 	  .mask = SMB5_USBIN_ADAPTER_ALLOW_MASK,
+-	  .val = SMB5_USBIN_ADAPTER_ALLOW_5V_TO_9V },
++	  .val = SMB5_USBIN_ADAPTER_ALLOW_5V_TO_12V },
+ 	{ .addr = AICL_RERUN_TIME_CFG, .mask = AICL_RERUN_TIME_MASK, .val = 0x3 },
+ 	{ .addr = OTG_CFG, .mask = OTG_EN_SRC_CFG_BIT, .val = 0 },
+ 	{ .addr = SMB5_CHARGE_RCHG_SOC_THRESHOLD_CFG, .mask = 0xff, .val = 98 },
++	{ .addr = SMB5_USBIN_AICL_OPTIONS_CFG,
++	  .mask = SMB5_USBIN_AICL_PERIODIC_RERUN_EN_BIT,
++	  .val = SMB5_USBIN_AICL_PERIODIC_RERUN_EN_BIT },
++	{ .addr = SMB5_USBIN_CMD_IL,
++	  .mask = SMB5_USBIN_SUSPEND_BIT,
++	  .val = 0 },
+ 	{ .addr = CHGR_CFG2,
+ 	  .mask = I_TERM_BIT | AUTO_RECHG_BIT | CHARGER_INHIBIT_BIT,
+ 	  .val = 0 },
+ 	{ .addr = USBIN_OPTIONS_1_CFG,
+-	  .mask = HVDCP_AUTH_ALG_EN_CFG_BIT | SMB5_BC1P2_SRC_DETECT_BIT | HVDCP_EN_BIT,
+-	  .val = HVDCP_AUTH_ALG_EN_CFG_BIT | SMB5_BC1P2_SRC_DETECT_BIT | HVDCP_EN_BIT },
++	  .mask = HVDCP_AUTH_ALG_EN_CFG_BIT | HVDCP_AUTONOMOUS_MODE_EN_CFG_BIT |
++		  SMB5_BC1P2_SRC_DETECT_BIT | HVDCP_EN_BIT,
++	  .val = SMB5_BC1P2_SRC_DETECT_BIT },
+ 	{ .addr = USBIN_ICL_OPTIONS,
+ 	  .mask = USB51_MODE_BIT | USBIN_MODE_CHG_BIT,
+ 	  .val = USBIN_MODE_CHG_BIT },
+@@ -1099,7 +1149,7 @@
+ 
+ 	if (chip->data->is_smb5 && chip->no_batt_therm) {
+ 		rc = regmap_update_bits(chip->regmap, chip->base + JEITA_EN_CFG,
+-					SMB5_JEITA_EN_BIT, 0);
++					SMB5_JEITA_EN_MASK, 0);
+ 		if (rc < 0)
+ 			return rc;
+ 	}
+@@ -1163,6 +1213,47 @@
+ }
+ static DEVICE_ATTR_RO(pogo_attached);
+ 
++static void smb_pogo_set_boost_locked(struct smb_chip *chip, bool enable)
++{
++	if (chip->pogo_boost_supply) {
++		if (enable && !chip->pogo_boost_enabled) {
++			if (regulator_enable(chip->pogo_boost_supply) == 0)
++				chip->pogo_boost_enabled = true;
++		} else if (!enable && chip->pogo_boost_enabled) {
++			regulator_disable(chip->pogo_boost_supply);
++			chip->pogo_boost_enabled = false;
++		}
++	} else if (chip->pogo_boost_gpio) {
++		gpiod_set_value_cansleep(chip->pogo_boost_gpio, enable ? 1 : 0);
++	}
++}
++
++static void smb_pogo_cleanup_boost(void *data)
++{
++	struct smb_chip *chip = data;
++
++	mutex_lock(&chip->pogo_lock);
++	smb_pogo_set_boost_locked(chip, false);
++	mutex_unlock(&chip->pogo_lock);
++}
++
++static irqreturn_t smb_handle_pogo_det(int irq, void *data)
++{
++	struct smb_chip *chip = data;
++	bool pogo_on;
++
++	msleep(50);
++	mutex_lock(&chip->pogo_lock);
++	pogo_on = chip->pogo_det_gpio &&
++		  gpiod_get_value_cansleep(chip->pogo_det_gpio) > 0;
++	smb_pogo_set_boost_locked(chip, pogo_on);
++	if (chip->pogo_pwr_gpio)
++		gpiod_set_value_cansleep(chip->pogo_pwr_gpio, pogo_on ? 1 : 0);
++	mutex_unlock(&chip->pogo_lock);
++
++	return IRQ_HANDLED;
++}
++
+ static ssize_t pogo_reset_store(struct device *dev,
+ 				struct device_attribute *attr,
+ 				const char *buf, size_t count)
+@@ -1172,19 +1263,19 @@
+ 	if (!chip || (!chip->pogo_pwr_gpio && !chip->pogo_en_gpio))
+ 		return -ENODEV;
+ 
++	mutex_lock(&chip->pogo_lock);
+ 	if (chip->pogo_en_gpio)
+ 		gpiod_set_value_cansleep(chip->pogo_en_gpio, 0);
+-	if (chip->pogo_boost_gpio)
+-		gpiod_set_value_cansleep(chip->pogo_boost_gpio, 0);
++	smb_pogo_set_boost_locked(chip, false);
+ 	if (chip->pogo_pwr_gpio)
+ 		gpiod_set_value_cansleep(chip->pogo_pwr_gpio, 0);
+ 	msleep(250);
+ 	if (chip->pogo_det_gpio && gpiod_get_value_cansleep(chip->pogo_det_gpio) > 0) {
+-		if (chip->pogo_boost_gpio)
+-			gpiod_set_value_cansleep(chip->pogo_boost_gpio, 1);
++		smb_pogo_set_boost_locked(chip, true);
+ 		if (chip->pogo_pwr_gpio)
+ 			gpiod_set_value_cansleep(chip->pogo_pwr_gpio, 1);
+ 	}
++	mutex_unlock(&chip->pogo_lock);
+ 	dev_info(dev, "Power-cycled Lenovo Pogo VBUS boost & keyboard MCU rails\n");
+ 	return count;
+ }
+@@ -1217,6 +1308,7 @@
+ 	if (!chip->data)
+ 		return -EINVAL;
+ 	platform_set_drvdata(pdev, chip);
++	mutex_init(&chip->pogo_lock);
+ 	chip->no_batt_therm = device_property_read_bool(chip->dev, "lenovo,no-batt-therm");
+ 	chip->pogo_det_gpio = devm_gpiod_get_optional(chip->dev, "pogo-det", GPIOD_IN);
+ 	if (IS_ERR(chip->pogo_det_gpio))
+@@ -1233,9 +1325,41 @@
+ 		chip->pogo_en_gpio = devm_gpiod_get_optional(chip->dev, "pogo-en", GPIOD_OUT_LOW);
+ 		if (IS_ERR(chip->pogo_en_gpio))
+ 			return dev_err_probe(chip->dev, PTR_ERR(chip->pogo_en_gpio), "Couldn't get pogo-en GPIO\n");
+-		chip->pogo_boost_gpio = devm_gpiod_get_optional(chip->dev, "pogo-boost", pwr_flag);
+-		if (IS_ERR(chip->pogo_boost_gpio))
+-			return dev_err_probe(chip->dev, PTR_ERR(chip->pogo_boost_gpio), "Couldn't get pogo-boost GPIO\n");
++		chip->pogo_boost_supply = devm_regulator_get_optional(chip->dev, "pogo-boost");
++		if (IS_ERR(chip->pogo_boost_supply)) {
++			if (PTR_ERR(chip->pogo_boost_supply) == -ENODEV)
++				chip->pogo_boost_supply = NULL;
++			else
++				return dev_err_probe(chip->dev, PTR_ERR(chip->pogo_boost_supply),
++						     "Couldn't get pogo-boost supply\n");
++		}
++		if (!chip->pogo_boost_supply) {
++			chip->pogo_boost_gpio = devm_gpiod_get_optional(chip->dev, "pogo-boost", pwr_flag);
++			if (IS_ERR(chip->pogo_boost_gpio))
++				return dev_err_probe(chip->dev, PTR_ERR(chip->pogo_boost_gpio),
++						     "Couldn't get pogo-boost GPIO\n");
++		} else {
++			rc = devm_add_action_or_reset(chip->dev, smb_pogo_cleanup_boost, chip);
++			if (rc)
++				return rc;
++			mutex_lock(&chip->pogo_lock);
++			smb_pogo_set_boost_locked(chip, pogo_on);
++			mutex_unlock(&chip->pogo_lock);
++		}
++		if (chip->pogo_det_gpio) {
++			int pogo_irq = gpiod_to_irq(chip->pogo_det_gpio);
++
++			if (pogo_irq > 0) {
++				rc = devm_request_threaded_irq(chip->dev, pogo_irq, NULL,
++							       smb_handle_pogo_det,
++							       IRQF_TRIGGER_RISING |
++							       IRQF_TRIGGER_FALLING |
++							       IRQF_ONESHOT,
++							       "pogo-det", chip);
++				if (rc < 0)
++					dev_warn(chip->dev, "Couldn't request pogo-det irq: %d\n", rc);
++			}
++		}
+ 	}
+ 
+ 	chip->regmap = dev_get_regmap(pdev->dev.parent, NULL);
+diff --git a/drivers/regulator/qcom_usb_vbus-regulator.c b/drivers/regulator/qcom_usb_vbus-regulator.c
+--- a/drivers/regulator/qcom_usb_vbus-regulator.c
++++ b/drivers/regulator/qcom_usb_vbus-regulator.c
+@@ -34,6 +34,7 @@
+ 
+ static struct regulator_desc qcom_usb_vbus_rdesc = {
+ 	.name = "usb_vbus",
++	.supply_name = "vin",
+ 	.ops = &qcom_usb_vbus_reg_ops,
+ 	.owner = THIS_MODULE,
+ 	.type = REGULATOR_VOLTAGE,
+diff --git a/drivers/usb/dwc3/core.h b/drivers/usb/dwc3/core.h
+--- a/drivers/usb/dwc3/core.h
++++ b/drivers/usb/dwc3/core.h
+@@ -1010,6 +1010,7 @@
+ 	void	(*pre_run_stop)(struct dwc3 *dwc, bool is_on);
+ };
+ extern const struct dwc3_glue_ops dwc3_qcom_legacy_glue_ops;
++void dwc3_qcom_legacy_set_utmi_clk(bool use_utmi);
+ 
+ /**
+  * struct dwc3 - representation of our controller
+diff --git a/drivers/usb/dwc3/dwc3-qcom-legacy.c b/drivers/usb/dwc3/dwc3-qcom-legacy.c
+--- a/drivers/usb/dwc3/dwc3-qcom-legacy.c
++++ b/drivers/usb/dwc3/dwc3-qcom-legacy.c
+@@ -90,10 +90,16 @@
+ 	enum usb_dr_mode	mode;
+ 	bool			is_suspended;
+ 	bool			pm_suspended;
++	bool			use_utmi_clk;
++	bool			vbus_override;
+ 	struct icc_path		*icc_path_ddr;
+ 	struct icc_path		*icc_path_apps;
+ };
+ 
++static DEFINE_MUTEX(dwc3_qcom_utmi_lock);
++static struct dwc3_qcom *dwc3_qcom_utmi_inst;
++static bool dwc3_qcom_want_utmi_clk;
++
+ static inline void dwc3_qcom_setbits(void __iomem *base, u32 offset, u32 val)
+ {
+ 	u32 reg;
+@@ -120,6 +126,7 @@
+ 
+ static void dwc3_qcom_vbus_override_enable(struct dwc3_qcom *qcom, bool enable)
+ {
++	qcom->vbus_override = enable;
+ 	if (enable) {
+ 		dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_SS_PHY_CTRL,
+ 				  LANE0_PWR_PRESENT);
+@@ -493,6 +500,24 @@
+ 	}
+ 
+ 	qcom->is_suspended = false;
++	{
++		guard(mutex)(&dwc3_qcom_utmi_lock);
++		dwc3_qcom_vbus_override_enable(qcom, qcom->vbus_override);
++		if (qcom->use_utmi_clk) {
++			dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
++					  PIPE_UTMI_CLK_DIS);
++			usleep_range(100, 1000);
++			dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
++					  PIPE_UTMI_CLK_SEL | PIPE3_PHYSTATUS_SW);
++			usleep_range(100, 1000);
++			dwc3_qcom_clrbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
++					  PIPE_UTMI_CLK_DIS);
++		} else {
++			dwc3_qcom_clrbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
++					  PIPE_UTMI_CLK_SEL | PIPE3_PHYSTATUS_SW |
++					  PIPE_UTMI_CLK_DIS);
++		}
++	}
+ 
+ 	return 0;
+ }
+@@ -516,16 +541,23 @@
+ 	return IRQ_HANDLED;
+ }
+ 
+-static void dwc3_qcom_select_utmi_clk(struct dwc3_qcom *qcom)
++static void dwc3_qcom_apply_utmi_clk(struct dwc3_qcom *qcom, bool use_utmi)
+ {
+-	/* Configure dwc3 to use UTMI clock as PIPE clock not present */
++	if (!qcom || !qcom->qscratch_base || qcom->is_suspended)
++		return;
++
++	/* Gate PIPE/UTMI mux while switching clock source for DWC3 core */
+ 	dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
+ 			  PIPE_UTMI_CLK_DIS);
+ 
+ 	usleep_range(100, 1000);
+ 
+-	dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
+-			  PIPE_UTMI_CLK_SEL | PIPE3_PHYSTATUS_SW);
++	if (use_utmi)
++		dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
++				  PIPE_UTMI_CLK_SEL | PIPE3_PHYSTATUS_SW);
++	else
++		dwc3_qcom_clrbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
++				  PIPE_UTMI_CLK_SEL | PIPE3_PHYSTATUS_SW);
+ 
+ 	usleep_range(100, 1000);
+ 
+@@ -533,6 +565,22 @@
+ 			  PIPE_UTMI_CLK_DIS);
+ }
+ 
++void dwc3_qcom_legacy_set_utmi_clk(bool use_utmi)
++{
++	guard(mutex)(&dwc3_qcom_utmi_lock);
++
++	dwc3_qcom_want_utmi_clk = use_utmi;
++	if (!dwc3_qcom_utmi_inst)
++		return;
++
++	if (dwc3_qcom_utmi_inst->use_utmi_clk == use_utmi)
++		return;
++
++	dwc3_qcom_utmi_inst->use_utmi_clk = use_utmi;
++	dwc3_qcom_apply_utmi_clk(dwc3_qcom_utmi_inst, use_utmi);
++}
++EXPORT_SYMBOL_GPL(dwc3_qcom_legacy_set_utmi_clk);
++
+ static int dwc3_qcom_request_irq(struct dwc3_qcom *qcom, int irq,
+ 				 const char *name)
+ {
+@@ -792,13 +840,19 @@
+ 	 */
+ 	ignore_pipe_clk = device_property_read_bool(dev,
+ 				"qcom,select-utmi-as-pipe-clk");
+-	if (ignore_pipe_clk)
+-		dwc3_qcom_select_utmi_clk(qcom);
++	qcom->is_suspended = false;
++	{
++		guard(mutex)(&dwc3_qcom_utmi_lock);
++		dwc3_qcom_utmi_inst = qcom;
++		qcom->use_utmi_clk = ignore_pipe_clk || dwc3_qcom_want_utmi_clk;
++		if (qcom->use_utmi_clk)
++			dwc3_qcom_apply_utmi_clk(qcom, true);
++	}
+ 
+ 	ret = dwc3_qcom_of_register_core(pdev);
+ 	if (ret) {
+ 		dev_err(dev, "failed to register DWC3 Core, err=%d\n", ret);
+-		goto clk_disable;
++		goto clear_utmi_inst;
+ 	}
+ 
+ 	ret = dwc3_qcom_interconnect_init(qcom);
+@@ -832,6 +886,12 @@
+ depopulate:
+ 	of_platform_depopulate(&pdev->dev);
+ 	platform_device_put(qcom->dwc3);
++clear_utmi_inst:
++	{
++		guard(mutex)(&dwc3_qcom_utmi_lock);
++		if (dwc3_qcom_utmi_inst == qcom)
++			dwc3_qcom_utmi_inst = NULL;
++	}
+ clk_disable:
+ 	for (i = qcom->num_clocks - 1; i >= 0; i--) {
+ 		clk_disable_unprepare(qcom->clks[i]);
+@@ -849,6 +909,12 @@
+ 	struct device *dev = &pdev->dev;
+ 	int i;
+ 
++	{
++		guard(mutex)(&dwc3_qcom_utmi_lock);
++		if (dwc3_qcom_utmi_inst == qcom)
++			dwc3_qcom_utmi_inst = NULL;
++	}
++
+ 	of_platform_depopulate(&pdev->dev);
+ 	platform_device_put(qcom->dwc3);
+ 

@@ -1,0 +1,991 @@
+From 7f86ce786124f9ab7a6242ee2ce17eab53d6058e Mon Sep 17 00:00:00 2001
+From: ISNing <isning_sf@outlook.com>
+Date: Fri, 25 Dec 2026 18:57:00 +0800
+Subject: [PATCH] drm/msm/dp, usb: typec, arm64: dts: qcom: j716f: fix 4K@160Hz
+ DP hotplug/boot modeset and Adreno 650 gfx-mem BW (#45)
+
+- drm/msm/dp (dp_ctrl, dp_display, dp_drm, dp_panel, dp_audio) & dpu1:
+  * Align DSC compression to SM8250 DPU 6.0 (DSC 1.1) + DP HW v1.2 capabilities:
+    native uncompressed 10-bpc up to 3840x2160@96Hz, integer 3:1 8-bpc DSC with
+    10-to-8-bit PingPong spatial dithering + FEC for 4K@120/144/160Hz, and
+    dynamic HDR10/BT.2020 VSCEXT/GENERIC0 peripheral flush across DSC & non-DSC.
+  * Restore DP AUX & HPD controller IRQ state after msm_dp_ctrl_reset() when
+    core clocks remain active, pair hpd_pm_active / bridge_pm_active under
+    event_mutex, add DPCD AUX settle retries and ST_DISCONNECT_PENDING timeout
+    recovery, and permit !active disable commits when !link_ready.
+- usb: typec: displayport & mux/nb7vpq904m:
+  * Sequence dp_altmode_notify() and 4..6 ms SBU switch closure before firing
+    drm_connector_oob_hotplug_event(), plus deferred 750 ms OOB HPD retry for
+    boot-attached Type-C DP docks.
+- arm64: dts: qcom: sm8250-lenovo-j716f & power: qcom_smbx:
+  * Add Adreno 650 gfx-mem interconnect path (MASTER_GRAPHICS_3D -> SLAVE_EBI_CH0)
+    and opp-peak-kBps votes up to 10944000 kB/s (43.8 GB/s 4-ch LPDDR5 peak BW)
+    for tear-free 4K@160Hz Wayland compositing.
+---
+ .../boot/dts/qcom/sm8250-lenovo-j716f.dts     |  46 ++++++
+ drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c |  12 ++
+ drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c   |  23 ++-
+ .../drm/msm/disp/dpu1/dpu_encoder_phys_vid.c  |   3 +-
+ drivers/gpu/drm/msm/dp/dp_audio.c             |   6 +
+ drivers/gpu/drm/msm/dp/dp_ctrl.c              |  32 ++--
+ drivers/gpu/drm/msm/dp/dp_display.c           | 144 +++++++++++++++---
+ drivers/gpu/drm/msm/dp/dp_display.h           |   5 +-
+ drivers/gpu/drm/msm/dp/dp_drm.c               |  10 +-
+ drivers/gpu/drm/msm/dp/dp_panel.c             |   8 +-
+ drivers/power/supply/qcom_smbx.c              |   5 -
+ drivers/usb/typec/altmodes/displayport.c      |  80 ++++++++--
+ drivers/usb/typec/mux/nb7vpq904m.c            |  83 ++++++++--
+ 13 files changed, 384 insertions(+), 73 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-lenovo-j716f.dts b/arch/arm64/boot/dts/qcom/sm8250-lenovo-j716f.dts
+index ef34c2b..e6a3d9c 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-lenovo-j716f.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-lenovo-j716f.dts
+@@ -7,6 +7,7 @@
+ 
+ #include <dt-bindings/arm/qcom,ids.h>
+ #include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/interconnect/qcom,icc.h>
+ #include <dt-bindings/sound/qcom,q6afe.h>
+ #include <dt-bindings/sound/qcom,q6asm.h>
+ #include <dt-bindings/clock/qcom,camcc-sm8250.h>
+@@ -691,6 +692,9 @@ &gpi_dma2 {
+ };
+ 
+ &gpu {
++	interconnects = <&gem_noc MASTER_GRAPHICS_3D QCOM_ICC_TAG_ALWAYS
++			 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>;
++	interconnect-names = "gfx-mem";
+ 	status = "okay";
+ 
+ 	zap-shader {
+@@ -699,6 +703,36 @@ zap-shader {
+ 	};
+ };
+ 
++&gpu_opp_table {
++	opp-670000000 {
++		opp-peak-kBps = <10944000>;
++	};
++
++	opp-587000000 {
++		opp-peak-kBps = <8368000>;
++	};
++
++	opp-525000000 {
++		opp-peak-kBps = <7216000>;
++	};
++
++	opp-490000000 {
++		opp-peak-kBps = <6220000>;
++	};
++
++	opp-441600000 {
++		opp-peak-kBps = <5412000>;
++	};
++
++	opp-400000000 {
++		opp-peak-kBps = <4068000>;
++	};
++
++	opp-305000000 {
++		opp-peak-kBps = <3072000>;
++	};
++};
++
+ &i2c1 {
+ 	clock-frequency = <1000000>;
+ 	status = "okay";
+@@ -752,6 +786,12 @@ nb7vpq904m: redriver@19 {
+ 		retimer-switch;
+ 		orientation-switch;
+ 
++		/* Stock Lenovo TB-J716F redriver@19 [USB CH_A..D, DP CH_A..D] 8.1 Gbps HBR3 calibration */
++		eq = /bits/ 8 <0x04 0x04 0x04 0x04 0x04 0x06 0x06 0x04>;
++		flat-gain = /bits/ 8 <0x03 0x01 0x01 0x03 0x00 0x03 0x03 0x00>;
++		output-comp = /bits/ 8 <0x03 0x03 0x03 0x03 0x03 0x03 0x03 0x03>;
++		loss-match = /bits/ 8 <0x01 0x03 0x03 0x01 0x03 0x03 0x03 0x03>;
++
+ 		ports {
+ 			#address-cells = <1>;
+ 			#size-cells = <0>;
+@@ -2685,3 +2725,9 @@ opp-690000000 {
+ 		required-opps = <&rpmhpd_opp_turbo_l1>;
+ 	};
+ };
++
++&dp_opp_table {
++	opp-810000000 {
++		required-opps = <&rpmhpd_opp_turbo_l1>;
++	};
++};
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c
+index 581a663..20394d8 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c
+@@ -15,6 +15,7 @@
+ #include "dpu_kms.h"
+ #include "dpu_trace.h"
+ #include "dpu_crtc.h"
++#include "dpu_encoder.h"
+ #include "dpu_core_perf.h"
+ 
+ /**
+@@ -88,6 +89,7 @@ static u64 _dpu_core_perf_calc_clk(const struct dpu_perf_cfg *perf_cfg,
+ 		struct drm_crtc *crtc, struct drm_crtc_state *state)
+ {
+ 	struct dpu_crtc_state *dpu_cstate = to_dpu_crtc_state(state);
++	struct drm_encoder *encoder;
+ 	struct drm_plane *plane;
+ 	struct dpu_plane_state *pstate;
+ 	struct drm_display_mode *mode;
+@@ -99,6 +101,16 @@ static u64 _dpu_core_perf_calc_clk(const struct dpu_perf_cfg *perf_cfg,
+ 	if (dpu_cstate->num_mixers > 1)
+ 		do_div(mode_clk, dpu_cstate->num_mixers);
+ 
++	/*
++	 * Widebus DisplayPort INTF/DSC logic runs synchronously at mode->clock / 2
++	 * (including HBlank) and shares RPMHPD_MMCX with MDP_CLK; floor mode_clk
++	 * by the Widebus pixel clock so 4K@120/144/160Hz votes TURBO / TURBO_L1.
++	 */
++	drm_for_each_encoder_mask(encoder, crtc->dev, state->encoder_mask) {
++		if (dpu_encoder_is_widebus_enabled(encoder))
++			mode_clk = max_t(u64, mode_clk, (u64)mode->clock * 500ULL);
++	}
++
+ 	drm_atomic_crtc_for_each_plane(plane, crtc) {
+ 		pstate = to_dpu_plane_state(plane->state);
+ 		if (!pstate)
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+index b0d2417..5712252 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+@@ -211,6 +211,7 @@ struct dpu_encoder_virt {
+ 	u32 idle_timeout;
+ 
+ 	bool wide_bus_en;
++	bool dsc_cfg_dirty;
+ 
+ 	/* DSC configuration */
+ 	struct drm_dsc_config *dsc;
+@@ -752,6 +753,8 @@ bool dpu_encoder_needs_modeset(struct drm_encoder *drm_enc, struct drm_atomic_st
+ 		struct msm_drm_private *priv = drm_enc->dev->dev_private;
+ 		struct drm_crtc_state *crtc_state =
+ 			drm_atomic_get_new_crtc_state(state, conn_state->crtc);
++		struct drm_crtc_state *old_crtc_state =
++			drm_atomic_get_old_crtc_state(state, conn_state->crtc);
+ 		struct drm_connector_state *old_conn_state =
+ 			drm_atomic_get_old_connector_state(state, connector);
+ 		int index = dpu_enc->disp_info.h_tile_instance[0];
+@@ -760,6 +763,11 @@ bool dpu_encoder_needs_modeset(struct drm_encoder *drm_enc, struct drm_atomic_st
+ 		    old_conn_state->max_requested_bpc != conn_state->max_requested_bpc)
+ 			return true;
+ 
++		if (old_crtc_state && crtc_state &&
++		    !drm_mode_equal(&old_crtc_state->adjusted_mode,
++				    &crtc_state->adjusted_mode))
++			return true;
++
+ 		if (crtc_state &&
+ 		    (!!dpu_enc->hw_dsc[0] !=
+ 		     msm_dp_is_dsc_mode(priv->kms->dp[index],
+@@ -1260,6 +1268,7 @@ static void dpu_encoder_virt_atomic_mode_set(struct drm_encoder *drm_enc,
+ 	}
+ 
+ 	dpu_enc->dsc_mask = dsc_mask;
++	dpu_enc->dsc_cfg_dirty = true;
+ 
+ 	if ((dpu_enc->disp_info.intf_type == INTF_WB && conn_state->writeback_job) ||
+ 	    dpu_enc->disp_info.intf_type == INTF_DP) {
+@@ -1361,6 +1370,8 @@ void dpu_encoder_virt_runtime_resume(struct drm_encoder *drm_enc)
+ 	if (!dpu_enc->enabled)
+ 		goto out;
+ 
++	dpu_enc->dsc_cfg_dirty = true;
++
+ 	if (dpu_enc->cur_slave && dpu_enc->cur_slave->ops.restore)
+ 		dpu_enc->cur_slave->ops.restore(dpu_enc->cur_slave);
+ 	if (dpu_enc->cur_master && dpu_enc->cur_master->ops.restore)
+@@ -1389,6 +1400,7 @@ static void dpu_encoder_virt_atomic_enable(struct drm_encoder *drm_enc,
+ 
+ 	dpu_enc->connector = drm_atomic_get_new_connector_for_encoder(state, drm_enc);
+ 	dpu_enc->dsc = dpu_encoder_get_dsc_config(drm_enc);
++	dpu_enc->dsc_cfg_dirty = true;
+ 
+ 	cur_mode = &dpu_enc->base.crtc->state->adjusted_mode;
+ 
+@@ -2091,9 +2103,13 @@ static void dpu_encoder_prep_dsc(struct dpu_encoder_virt *dpu_enc,
+ 	enc_ip_w = intf_ip_w / num_dsc;
+ 	initial_lines = dpu_encoder_dsc_initial_line_calc(dsc, enc_ip_w);
+ 
+-	for (i = 0; i < num_dsc; i++)
+-		dpu_encoder_dsc_pipe_cfg(ctl, hw_dsc[i], hw_pp[i],
+-					 dsc, dsc_common_mode, initial_lines);
++	if (dpu_enc->disp_info.intf_type != INTF_DP || dpu_enc->dsc_cfg_dirty) {
++		for (i = 0; i < num_dsc; i++)
++			dpu_encoder_dsc_pipe_cfg(ctl, hw_dsc[i], hw_pp[i],
++						 dsc, dsc_common_mode,
++						 initial_lines);
++		dpu_enc->dsc_cfg_dirty = false;
++	}
+ 
+ 	if (dpu_enc->disp_info.intf_type == INTF_DP) {
+ 		struct msm_drm_private *priv = dpu_enc->base.dev->dev_private;
+@@ -2139,6 +2155,7 @@ void dpu_encoder_prepare_for_kickoff(struct drm_encoder *drm_enc)
+ 
+ 	/* if any phys needs reset, reset all phys, in-order */
+ 	if (needs_hw_reset) {
++		dpu_enc->dsc_cfg_dirty = true;
+ 		trace_dpu_enc_prepare_kickoff_reset(DRMID(drm_enc));
+ 		for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+ 			dpu_encoder_helper_hw_reset(dpu_enc->phys_encs[i]);
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
+index 4b409fa..ddaa295 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
+@@ -334,7 +334,8 @@ static void dpu_encoder_phys_vid_setup_timing_engine(
+ 
+ 	spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
+ 
+-	programmable_fetch_config(phys_enc, &timing_params);
++	if (phys_enc->hw_intf->cap->type != INTF_DP)
++		programmable_fetch_config(phys_enc, &timing_params);
+ }
+ 
+ static void dpu_encoder_phys_vid_vblank_irq(void *arg)
+diff --git a/drivers/gpu/drm/msm/dp/dp_audio.c b/drivers/gpu/drm/msm/dp/dp_audio.c
+index 41018e8..fa514de 100644
+--- a/drivers/gpu/drm/msm/dp/dp_audio.c
++++ b/drivers/gpu/drm/msm/dp/dp_audio.c
+@@ -333,6 +333,12 @@ void msm_dp_audio_shutdown(struct drm_bridge *bridge,
+ 		return;
+ 
+ 	msm_dp_audio_enable(audio, false);
++	{
++		u32 sdp_cfg = msm_dp_read_link(audio, MMSS_DP_SDP_CFG);
++
++		sdp_cfg &= ~(BIT(1) | BIT(2) | BIT(5) | BIT(6) | BIT(20));
++		msm_dp_write_link(audio, MMSS_DP_SDP_CFG, sdp_cfg);
++	}
+ 	/* signal the dp display to safely shutdown clocks */
+ 	msm_dp_display_signal_audio_complete(msm_dp_display);
+ }
+diff --git a/drivers/gpu/drm/msm/dp/dp_ctrl.c b/drivers/gpu/drm/msm/dp/dp_ctrl.c
+index e22b6c9..4079555 100644
+--- a/drivers/gpu/drm/msm/dp/dp_ctrl.c
++++ b/drivers/gpu/drm/msm/dp/dp_ctrl.c
+@@ -438,10 +438,8 @@ static void msm_dp_ctrl_config_ctrl(struct msm_dp_ctrl_private *ctrl)
+ 	drm_dbg_dp(ctrl->drm_dev, "DP_CONFIGURATION_CTRL=0x%x\n", config);
+ 
+ 	msm_dp_write_link(ctrl, REG_DP_CONFIGURATION_CTRL, config);
+-	msm_dp_write_link(ctrl, REG_DP_MAINLINK_CTRL,
+-			  msm_dp_read_link(ctrl, REG_DP_MAINLINK_CTRL) |
+-			  DP_MAINLINK_FB_BOUNDARY_SEL);
+-	msm_dp_write_link(ctrl, REG_DP_MAINLINK_LEVELS, 0x00000a08);
++	if (!(msm_dp_read_link(ctrl, MMSS_DP_AUDIO_CFG) & BIT(0)))
++		msm_dp_write_link(ctrl, REG_DP_MAINLINK_LEVELS, 0x00000a08);
+ }
+ 
+ static void msm_dp_ctrl_lane_mapping(struct msm_dp_ctrl_private *ctrl)
+@@ -485,6 +483,18 @@ static void msm_dp_ctrl_configure_source_params(struct msm_dp_ctrl_private *ctrl
+ 	drm_dbg_dp(ctrl->drm_dev, "misc settings = 0x%x\n", misc_val);
+ 	msm_dp_write_link(ctrl, REG_DP_MISC1_MISC0, misc_val);
+ 
++	/*
++	 * Clear reset-default Audio SDP enable bits (0x00100066) when DP audio
++	 * engine is inactive so SDP arbiter does not reserve HBlank slots for
++	 * unused audio packets alongside DSC PPS and HDR10 SDPs.
++	 */
++	if (!(msm_dp_read_link(ctrl, MMSS_DP_AUDIO_CFG) & BIT(0))) {
++		u32 sdp_cfg = msm_dp_read_link(ctrl, MMSS_DP_SDP_CFG);
++
++		sdp_cfg &= ~(BIT(1) | BIT(2) | BIT(5) | BIT(6) | BIT(20));
++		msm_dp_write_link(ctrl, MMSS_DP_SDP_CFG, sdp_cfg);
++	}
++
+ 	msm_dp_panel_timing_cfg(ctrl->panel, ctrl->msm_dp_ctrl.wide_bus_en);
+ }
+ 
+@@ -2075,17 +2085,13 @@ static void msm_dp_ctrl_fec_dsc_setup(struct msm_dp_ctrl_private *ctrl)
+ 	drm_dbg_dp(ctrl->drm_dev, "sink fec status=0x%x\n", fec_sts);
+ 
+ 	if (ctrl->panel->msm_dp_mode.dsc_en) {
+-		u8 irq_vec = 0, dsc_sts = 0;
++		u8 dsc_sts = 0;
+ 
+ 		if (drm_dp_dpcd_readb(ctrl->aux, DP_DSC_STATUS, &dsc_sts) == 1 &&
+ 		    dsc_sts)
+ 			drm_dp_dpcd_writeb(ctrl->aux, DP_DSC_STATUS, dsc_sts);
+-		if (drm_dp_dpcd_readb(ctrl->aux, DP_DEVICE_SERVICE_IRQ_VECTOR,
+-				      &irq_vec) == 1 && irq_vec)
+-			drm_dp_dpcd_writeb(ctrl->aux,
+-					   DP_DEVICE_SERVICE_IRQ_VECTOR,
+-					   irq_vec);
+-		drm_dp_dpcd_writeb(ctrl->aux, DP_DSC_ENABLE, DP_DECOMPRESSION_EN);
++		drm_dp_dpcd_writeb(ctrl->aux, DP_DSC_ENABLE,
++				   DP_DECOMPRESSION_EN);
+ 	}
+ }
+ 
+@@ -2778,6 +2784,10 @@ void msm_dp_ctrl_off(struct msm_dp_ctrl *msm_dp_ctrl)
+ 	msm_dp_ctrl_mainlink_disable(ctrl);
+ 
+ 	msm_dp_ctrl_reset(&ctrl->msm_dp_ctrl);
++	if (ctrl->core_clks_on) {
++		msm_dp_ctrl_enable_irq(&ctrl->msm_dp_ctrl);
++		msm_dp_aux_init(ctrl->aux);
++	}
+ 
+ 	if (ctrl->stream_clks_on) {
+ 		clk_disable_unprepare(ctrl->pixel_clk);
+diff --git a/drivers/gpu/drm/msm/dp/dp_display.c b/drivers/gpu/drm/msm/dp/dp_display.c
+index f391260..122870b 100644
+--- a/drivers/gpu/drm/msm/dp/dp_display.c
++++ b/drivers/gpu/drm/msm/dp/dp_display.c
+@@ -83,6 +83,9 @@ struct msm_dp_display_private {
+ 	bool core_initialized;
+ 	bool phy_initialized;
+ 	bool audio_supported;
++	bool hpd_pm_active;
++	bool bridge_pm_active;
++	u32 disconnect_wait_cnt;
+ 
+ 	struct drm_device *drm_dev;
+ 
+@@ -396,9 +399,15 @@ static int msm_dp_display_process_hpd_high(struct msm_dp_display_private *dp)
+ 	struct drm_connector *connector = dp->msm_dp_display.connector;
+ 	const struct drm_display_info *info = &connector->display_info;
+ 	int rc = 0;
++	int attempt;
+ 	u8 dpcd[DP_RECEIVER_CAP_SIZE];
+ 
+-	rc = drm_dp_read_dpcd_caps(dp->aux, dpcd);
++	for (attempt = 0; attempt < 4; attempt++) {
++		rc = drm_dp_read_dpcd_caps(dp->aux, dpcd);
++		if (!rc)
++			break;
++		msleep(25);
++	}
+ 	if (rc)
+ 		goto end;
+ 
+@@ -581,6 +590,8 @@ static int msm_dp_display_usbpd_attention_cb(struct device *dev)
+ 	return rc;
+ }
+ 
++static int msm_dp_display_disable(struct msm_dp_display_private *dp);
++
+ static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp, u32 data)
+ {
+ 	u32 state;
+@@ -606,23 +617,48 @@ static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp, u32 data)
+ 	}
+ 
+ 	if (state == ST_DISCONNECT_PENDING) {
+-		/* wait until ST_DISCONNECTED */
+-		msm_dp_add_event(dp, EV_HPD_PLUG_INT, 0, 1); /* delay = 1 */
+-		mutex_unlock(&dp->event_mutex);
+-		return 0;
++		if (++dp->disconnect_wait_cnt < 15) {
++			/* wait until ST_DISCONNECTED */
++			msm_dp_add_event(dp, EV_HPD_PLUG_INT, 0, 1); /* delay = 1 */
++			mutex_unlock(&dp->event_mutex);
++			return 0;
++		}
++		DRM_WARN("forcing recovery from stuck ST_DISCONNECT_PENDING\n");
++		msm_dp_display_disable(dp);
++		if (dp->bridge_pm_active) {
++			dp->bridge_pm_active = false;
++			pm_runtime_put_sync(&pdev->dev);
++		}
++		dp->hpd_state = ST_DISCONNECTED;
++		dp->disconnect_wait_cnt = 0;
+ 	}
++	dp->disconnect_wait_cnt = 0;
+ 
+-	ret = pm_runtime_resume_and_get(&pdev->dev);
+-	if (ret) {
+-		DRM_ERROR("failed to pm_runtime_resume\n");
+-		mutex_unlock(&dp->event_mutex);
+-		return ret;
++	if (!dp->hpd_pm_active) {
++		ret = pm_runtime_resume_and_get(&pdev->dev);
++		if (ret) {
++			DRM_ERROR("failed to pm_runtime_resume\n");
++			mutex_unlock(&dp->event_mutex);
++			return ret;
++		}
++		dp->hpd_pm_active = true;
++	}
++
++	if (!dp->core_initialized) {
++		msm_dp_display_host_init(dp);
++	} else {
++		msm_dp_ctrl_enable_irq(dp->ctrl);
++		msm_dp_aux_init(dp->aux);
+ 	}
++	msm_dp_aux_enable_xfers(dp->aux, true);
+ 
+ 	ret = msm_dp_display_usbpd_configure_cb(&pdev->dev);
+ 	if (ret) {	/* link train failed */
+ 		dp->hpd_state = ST_DISCONNECTED;
+-		pm_runtime_put_sync(&pdev->dev);
++		if (dp->hpd_pm_active) {
++			dp->hpd_pm_active = false;
++			pm_runtime_put_sync(&pdev->dev);
++		}
+ 	} else {
+ 		dp->hpd_state = ST_MAINLINK_READY;
+ 	}
+@@ -672,9 +708,17 @@ static int msm_dp_hpd_unplug_handle(struct msm_dp_display_private *dp, u32 data)
+ 			msm_dp_display_host_phy_exit(dp);
+ 		}
+ 		msm_dp_display_notify_disconnect(&dp->msm_dp_display.pdev->dev);
++		if (dp->hpd_pm_active) {
++			dp->hpd_pm_active = false;
++			pm_runtime_put_sync(&pdev->dev);
++		}
+ 		mutex_unlock(&dp->event_mutex);
+ 		return 0;
+ 	} else if (state == ST_DISCONNECT_PENDING) {
++		if (dp->hpd_pm_active) {
++			dp->hpd_pm_active = false;
++			pm_runtime_put_sync(&pdev->dev);
++		}
+ 		mutex_unlock(&dp->event_mutex);
+ 		return 0;
+ 	} else if (state == ST_MAINLINK_READY) {
+@@ -682,7 +726,10 @@ static int msm_dp_hpd_unplug_handle(struct msm_dp_display_private *dp, u32 data)
+ 		msm_dp_display_host_phy_exit(dp);
+ 		dp->hpd_state = ST_DISCONNECTED;
+ 		msm_dp_display_notify_disconnect(&dp->msm_dp_display.pdev->dev);
+-		pm_runtime_put_sync(&pdev->dev);
++		if (dp->hpd_pm_active) {
++			dp->hpd_pm_active = false;
++			pm_runtime_put_sync(&pdev->dev);
++		}
+ 		mutex_unlock(&dp->event_mutex);
+ 		return 0;
+ 	}
+@@ -706,7 +753,10 @@ static int msm_dp_hpd_unplug_handle(struct msm_dp_display_private *dp, u32 data)
+ 			dp->msm_dp_display.connector_type, state);
+ 
+ 	/* uevent will complete disconnection part */
+-	pm_runtime_put_sync(&pdev->dev);
++	if (dp->hpd_pm_active) {
++		dp->hpd_pm_active = false;
++		pm_runtime_put_sync(&pdev->dev);
++	}
+ 	mutex_unlock(&dp->event_mutex);
+ 	return 0;
+ }
+@@ -882,8 +932,11 @@ static int msm_dp_display_disable(struct msm_dp_display_private *dp)
+ {
+ 	struct msm_dp *msm_dp_display = &dp->msm_dp_display;
+ 
+-	if (!msm_dp_display->power_on)
++	if (!msm_dp_display->power_on) {
++		if (dp->hpd_state == ST_DISCONNECT_PENDING)
++			msm_dp_display_host_phy_exit(dp);
+ 		return 0;
++	}
+ 
+ 	/* wait only if audio was enabled */
+ 	if (msm_dp_display->audio_enabled) {
+@@ -1616,11 +1669,35 @@ struct drm_dsc_config *msm_dp_get_dsc_config(struct msm_dp *msm_dp_display,
+ 	return &dp->panel->dsc;
+ }
+ 
++/*
++ * DPU INTF_DP drives active-high internal HSYNC/VSYNC signals
++ * (INTF_POLARITY_CTL = 0). On SM8250 DP v1.2 in SDE_PERIPH_UPDATE + DSC mode,
++ * programming REG_DP_HSYNC_VSYNC_WIDTH_POLARITY BIT(31) (v_active_low = 1) on
++ * VESA CVT-RB / CVT-RBv2 modes (-VSync) inverts the DP controller's VBlank
++ * PPS SDP window relative to DPU CTL_PERIPH_FLUSH, leaving MMSS_DP_FLUSH
++ * BIT(0) stuck at 1 so the sink never receives the 128-byte DSC PPS SDP.
++ * Normalize DSC adjusted_mode sync flags to active-high (+HSync/+VSync) while
++ * preserving the sink's exact native EDID pixel clock and blanking geometry.
++ */
++void msm_dp_bridge_adjust_dsc_mode(struct msm_dp *dp,
++				   struct drm_display_mode *adj_mode,
++				   const struct drm_connector_state *conn_state)
++{
++	if (!dp || !adj_mode || !adj_mode->clock || !dp->connector)
++		return;
++
++	if (!msm_dp_is_dsc_mode(dp, adj_mode, conn_state))
++		return;
++
++	adj_mode->flags &= ~(DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_NVSYNC);
++	adj_mode->flags |= DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC;
++}
++
+ void msm_dp_pps_flush(struct msm_dp *msm_dp_display)
+ {
+ 	struct msm_dp_display_private *dp;
+ 
+-	if (!msm_dp_display)
++	if (!msm_dp_display || !msm_dp_display->power_on)
+ 		return;
+ 
+ 	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
+@@ -1761,14 +1838,21 @@ void msm_dp_bridge_atomic_enable(struct drm_bridge *drm_bridge,
+ 		msm_dp_hpd_plug_handle(msm_dp_display, 0);
+ 
+ 	mutex_lock(&msm_dp_display->event_mutex);
+-	if (pm_runtime_resume_and_get(&dp->pdev->dev)) {
+-		DRM_ERROR("failed to pm_runtime_resume\n");
+-		mutex_unlock(&msm_dp_display->event_mutex);
+-		return;
++	if (!msm_dp_display->bridge_pm_active) {
++		if (pm_runtime_resume_and_get(&dp->pdev->dev)) {
++			DRM_ERROR("failed to pm_runtime_resume\n");
++			mutex_unlock(&msm_dp_display->event_mutex);
++			return;
++		}
++		msm_dp_display->bridge_pm_active = true;
+ 	}
+ 
+ 	hpd_state = msm_dp_display->hpd_state;
+ 	if (hpd_state != ST_DISPLAY_OFF && hpd_state != ST_MAINLINK_READY) {
++		if (msm_dp_display->bridge_pm_active) {
++			msm_dp_display->bridge_pm_active = false;
++			pm_runtime_put_sync(&dp->pdev->dev);
++		}
+ 		mutex_unlock(&msm_dp_display->event_mutex);
+ 		return;
+ 	}
+@@ -1776,6 +1860,10 @@ void msm_dp_bridge_atomic_enable(struct drm_bridge *drm_bridge,
+ 	rc = msm_dp_display_set_mode(dp, &msm_dp_display->msm_dp_mode);
+ 	if (rc) {
+ 		DRM_ERROR("Failed to perform a mode set, rc=%d\n", rc);
++		if (msm_dp_display->bridge_pm_active) {
++			msm_dp_display->bridge_pm_active = false;
++			pm_runtime_put_sync(&dp->pdev->dev);
++		}
+ 		mutex_unlock(&msm_dp_display->event_mutex);
+ 		return;
+ 	}
+@@ -1783,6 +1871,9 @@ void msm_dp_bridge_atomic_enable(struct drm_bridge *drm_bridge,
+ 	hpd_state =  msm_dp_display->hpd_state;
+ 
+ 	if (hpd_state == ST_DISPLAY_OFF) {
++		msm_dp_ctrl_enable_irq(msm_dp_display->ctrl);
++		msm_dp_aux_init(msm_dp_display->aux);
++		msm_dp_aux_enable_xfers(msm_dp_display->aux, true);
+ 		msm_dp_display_host_phy_init(msm_dp_display);
+ 		force_link_train = true;
+ 	}
+@@ -1854,13 +1945,17 @@ void msm_dp_bridge_atomic_post_disable(struct drm_bridge *drm_bridge,
+ 	if (hpd_state == ST_DISCONNECT_PENDING) {
+ 		/* completed disconnection */
+ 		msm_dp_display->hpd_state = ST_DISCONNECTED;
++		msm_dp_display->disconnect_wait_cnt = 0;
+ 	} else {
+ 		msm_dp_display->hpd_state = ST_DISPLAY_OFF;
+ 	}
+ 
+ 	drm_dbg_dp(dp->drm_dev, "type=%d Done\n", dp->connector_type);
+ 
+-	pm_runtime_put_sync(&dp->pdev->dev);
++	if (msm_dp_display->bridge_pm_active) {
++		msm_dp_display->bridge_pm_active = false;
++		pm_runtime_put_sync(&dp->pdev->dev);
++	}
+ 	mutex_unlock(&msm_dp_display->event_mutex);
+ }
+ 
+@@ -1904,6 +1999,12 @@ void msm_dp_bridge_mode_set(struct drm_bridge *drm_bridge,
+ 		msm_dp_display->msm_dp_mode.dsc_en = false;
+ 
+ 	if (msm_dp_display->msm_dp_mode.dsc_en) {
++		msm_dp_display->msm_dp_mode.v_active_low = false;
++		msm_dp_display->msm_dp_mode.h_active_low = false;
++		msm_dp_display->msm_dp_mode.drm_mode.flags &=
++			~(DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_NVSYNC);
++		msm_dp_display->msm_dp_mode.drm_mode.flags |=
++			DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC;
+ 		msm_dp_display->msm_dp_mode.bpc =
+ 			msm_dp_panel->dsc.bits_per_component;
+ 		msm_dp_display->msm_dp_mode.bpp = 24;
+@@ -1982,6 +2083,7 @@ void msm_dp_bridge_hpd_notify(struct drm_bridge *bridge,
+ 
+ 	if (!msm_dp_display->link_ready && status == connector_status_connected)
+ 		msm_dp_add_event(dp, EV_HPD_PLUG_INT, 0, 0);
+-	else if (msm_dp_display->link_ready && status == connector_status_disconnected)
++	else if ((msm_dp_display->link_ready || dp->hpd_state != ST_DISCONNECTED) &&
++		 status == connector_status_disconnected)
+ 		msm_dp_add_event(dp, EV_HPD_UNPLUG_INT, 0, 0);
+ }
+diff --git a/drivers/gpu/drm/msm/dp/dp_display.h b/drivers/gpu/drm/msm/dp/dp_display.h
+index a0532ff..47d22d8 100644
+--- a/drivers/gpu/drm/msm/dp/dp_display.h
++++ b/drivers/gpu/drm/msm/dp/dp_display.h
+@@ -10,7 +10,7 @@
+ #include "disp/msm_disp_snapshot.h"
+ 
+ #define DP_MAX_PIXEL_CLK_KHZ		675000
+-#define DP_MAX_DSC_PIXEL_CLK_KHZ	720000
++#define DP_MAX_DSC_PIXEL_CLK_KHZ	760000
+ 
+ struct msm_dp {
+ 	struct drm_device *drm_dev;
+@@ -35,5 +35,8 @@ void msm_dp_display_signal_audio_start(struct msm_dp *msm_dp_display);
+ void msm_dp_display_signal_audio_complete(struct msm_dp *msm_dp_display);
+ void msm_dp_display_set_psr(struct msm_dp *dp, bool enter);
+ void msm_dp_display_debugfs_init(struct msm_dp *msm_dp_display, struct dentry *dentry, bool is_edp);
++void msm_dp_bridge_adjust_dsc_mode(struct msm_dp *dp,
++				   struct drm_display_mode *adj_mode,
++				   const struct drm_connector_state *conn_state);
+ 
+ #endif /* _DP_DISPLAY_H_ */
+diff --git a/drivers/gpu/drm/msm/dp/dp_drm.c b/drivers/gpu/drm/msm/dp/dp_drm.c
+index 6cb5f2d..77d20b2 100644
+--- a/drivers/gpu/drm/msm/dp/dp_drm.c
++++ b/drivers/gpu/drm/msm/dp/dp_drm.c
+@@ -57,8 +57,14 @@ static int msm_dp_bridge_atomic_check(struct drm_bridge *bridge,
+ 	 * disabled by the hardware and thus all access to it should be forbidden.
+ 	 * After that this piece of code can be removed.
+ 	 */
+-	if (bridge->ops & DRM_BRIDGE_OP_HPD)
+-		return (dp->link_ready) ? 0 : -ENOTCONN;
++	if (bridge->ops & DRM_BRIDGE_OP_HPD) {
++		if (crtc_state && crtc_state->active && !dp->link_ready)
++			return -ENOTCONN;
++	}
++
++	if (crtc_state && crtc_state->enable)
++		msm_dp_bridge_adjust_dsc_mode(dp, &crtc_state->adjusted_mode,
++					      conn_state);
+ 
+ 	return 0;
+ }
+diff --git a/drivers/gpu/drm/msm/dp/dp_panel.c b/drivers/gpu/drm/msm/dp/dp_panel.c
+index fd70a66..f557325 100644
+--- a/drivers/gpu/drm/msm/dp/dp_panel.c
++++ b/drivers/gpu/drm/msm/dp/dp_panel.c
+@@ -193,12 +193,6 @@ bool msm_dp_panel_is_dsc_mode(const struct msm_dp_panel *msm_dp_panel,
+ 			msm_dp_panel->link_info.rate * 8;
+ 	dsc_bpc = msm_dp_panel_get_dsc_bpc(msm_dp_panel, target_bpc);
+ 
+-	/*
+-	 * Use uncompressed output whenever the requested bpc (30 bpp at 10 bpc
+-	 * up to 4K@96Hz, or 24 bpp at 8 bpc up to 4K@120Hz on 4-lane HBR3) fits
+-	 * within the active link; enable 8.0 bpp DSC (3.75:1 at 10 bpc or 3:1
+-	 * at 8 bpc) + FEC whenever uncompressed bandwidth exceeds link capacity.
+-	 */
+ 	return (u64)mode_pclk_khz * (dsc_bpc * 3) > data_rate_khz;
+ }
+ 
+@@ -329,7 +323,7 @@ static u32 msm_dp_panel_get_supported_bpp(struct msm_dp_panel *msm_dp_panel,
+ 	data_rate_khz = link_info->num_lanes * link_info->rate * 8;
+ 
+ 	do {
+-		if (mode_pclk_khz * bpp <= data_rate_khz)
++		if ((u64)mode_pclk_khz * bpp <= data_rate_khz)
+ 			return bpp;
+ 		bpp -= 6;
+ 	} while (bpp > min_supported_bpp);
+diff --git a/drivers/power/supply/qcom_smbx.c b/drivers/power/supply/qcom_smbx.c
+index c87403d..20504b7 100644
+--- a/drivers/power/supply/qcom_smbx.c
++++ b/drivers/power/supply/qcom_smbx.c
+@@ -603,11 +603,6 @@ static int smb_get_prop_status(struct smb_chip *chip, int *val)
+ 		return 0;
+ 	}
+ 
+-	if (chip->data->is_smb5 && (stat[1] & SMB5_VBATT_GTET_INHIBIT_BIT)) {
+-		*val = POWER_SUPPLY_STATUS_FULL;
+-		return 0;
+-	}
+-
+ 	stat[0] = stat[0] & BATTERY_CHARGER_STATUS_MASK;
+ 
+ 	if (chip->data->is_smb5) {
+diff --git a/drivers/usb/typec/altmodes/displayport.c b/drivers/usb/typec/altmodes/displayport.c
+index 9d1d87a..2aefb75 100644
+--- a/drivers/usb/typec/altmodes/displayport.c
++++ b/drivers/usb/typec/altmodes/displayport.c
+@@ -9,9 +9,11 @@
+  */
+ 
+ #include <linux/delay.h>
++#include <linux/jiffies.h>
+ #include <linux/mutex.h>
+ #include <linux/module.h>
+ #include <linux/property.h>
++#include <linux/workqueue.h>
+ #include <linux/usb/pd_vdo.h>
+ #include <linux/usb/typec_dp.h>
+ #include <drm/drm_connector.h>
+@@ -75,6 +77,8 @@ struct dp_altmode {
+ 
+ 	struct mutex lock; /* device lock */
+ 	struct work_struct work;
++	struct delayed_work hpd_retry_work;
++	u8 hpd_retry_left;
+ 	struct typec_altmode *alt;
+ 	const struct typec_altmode *port;
+ 	struct fwnode_handle *connector_fwnode;
+@@ -96,6 +100,37 @@ static int dp_altmode_notify(struct dp_altmode *dp)
+ 	return typec_altmode_notify(dp->alt, conf, &dp->data);
+ }
+ 
++static void dp_altmode_arm_hpd_retry(struct dp_altmode *dp)
++{
++	if (dp->hpd && dp->data.conf && dp->connector_fwnode) {
++		dp->hpd_retry_left = 4;
++		mod_delayed_work(system_wq, &dp->hpd_retry_work,
++				 msecs_to_jiffies(750));
++	} else {
++		dp->hpd_retry_left = 0;
++		cancel_delayed_work(&dp->hpd_retry_work);
++	}
++}
++
++static void dp_altmode_hpd_retry_work(struct work_struct *work)
++{
++	struct dp_altmode *dp = container_of(to_delayed_work(work),
++					     struct dp_altmode,
++					     hpd_retry_work);
++
++	mutex_lock(&dp->lock);
++	if (dp->hpd && dp->data.conf && dp->connector_fwnode &&
++	    dp->hpd_retry_left > 0) {
++		dp->hpd_retry_left--;
++		drm_connector_oob_hotplug_event(dp->connector_fwnode,
++						connector_status_connected);
++		if (dp->hpd_retry_left > 0)
++			mod_delayed_work(system_wq, &dp->hpd_retry_work,
++					 msecs_to_jiffies(750));
++	}
++	mutex_unlock(&dp->lock);
++}
++
+ static int dp_altmode_configure(struct dp_altmode *dp, u8 con)
+ {
+ 	u8 pin_assign = 0;
+@@ -187,6 +222,15 @@ static int dp_altmode_status_update(struct dp_altmode *dp)
+ 				dp->pending_irq_hpd = true;
+ 		}
+ 	} else {
++		bool rising_hpd = !dp->hpd && hpd;
++
++		ret = dp_altmode_notify(dp);
++		if (ret)
++			return ret;
++
++		if (rising_hpd)
++			usleep_range(4000, 6000);
++
+ 		drm_connector_oob_hotplug_event(dp->connector_fwnode,
+ 						hpd ? connector_status_connected :
+ 						      connector_status_disconnected);
+@@ -196,6 +240,7 @@ static int dp_altmode_status_update(struct dp_altmode *dp)
+ 			dp->irq_hpd_count++;
+ 			sysfs_notify(&dp->alt->dev.kobj, "displayport", "irq_hpd");
+ 		}
++		dp_altmode_arm_hpd_retry(dp);
+ 	}
+ 
+ 	return ret;
+@@ -203,16 +248,26 @@ static int dp_altmode_status_update(struct dp_altmode *dp)
+ 
+ static int dp_altmode_configured(struct dp_altmode *dp)
+ {
++	int ret;
++
+ 	sysfs_notify(&dp->alt->dev.kobj, "displayport", "configuration");
+ 	sysfs_notify(&dp->alt->dev.kobj, "displayport", "pin_assignment");
++
+ 	/*
+-	 * If the DFP_D/UFP_D sends a change in HPD when first notifying the
+-	 * DisplayPort driver that it is connected, then we wait until
+-	 * configuration is complete to signal HPD.
++	 * Switch Type-C muxes, retimer, combo PHY, and SBU AUX switch out of
++	 * TYPEC_STATE_SAFE into DisplayPort modal state BEFORE signaling DRM
++	 * OOB HPD, so AUX transactions do not hit an open SBU switch.
+ 	 */
+-	if (dp->pending_hpd) {
++	ret = dp_altmode_notify(dp);
++	if (ret)
++		return ret;
++
++	if (dp->pending_hpd && dp->data.conf) {
++		if (dp->hpd)
++			usleep_range(4000, 6000);
+ 		drm_connector_oob_hotplug_event(dp->connector_fwnode,
+-						connector_status_connected);
++						dp->hpd ? connector_status_connected :
++							  connector_status_disconnected);
+ 		sysfs_notify(&dp->alt->dev.kobj, "displayport", "hpd");
+ 		dp->pending_hpd = false;
+ 		if (dp->pending_irq_hpd) {
+@@ -220,9 +275,15 @@ static int dp_altmode_configured(struct dp_altmode *dp)
+ 			sysfs_notify(&dp->alt->dev.kobj, "displayport", "irq_hpd");
+ 			dp->pending_irq_hpd = false;
+ 		}
++		dp_altmode_arm_hpd_retry(dp);
++	} else if (!dp->data.conf) {
++		dp->pending_hpd = false;
++		dp->pending_irq_hpd = false;
++		dp->hpd = false;
++		dp_altmode_arm_hpd_retry(dp);
+ 	}
+ 
+-	return dp_altmode_notify(dp);
++	return 0;
+ }
+ 
+ static int dp_altmode_configure_vdm(struct dp_altmode *dp, u32 conf)
+@@ -360,9 +421,6 @@ static void dp_altmode_attention(struct typec_altmode *alt, const u32 vdo)
+ 	if (dp_altmode_status_update(dp))
+ 		dev_warn(&alt->dev, "%s: status update failed\n", __func__);
+ 
+-	if (dp_altmode_notify(dp))
+-		dev_err(&alt->dev, "%s: notification failed\n", __func__);
+-
+ 	if (old_state == DP_STATE_IDLE && dp->state != DP_STATE_IDLE)
+ 		schedule_work(&dp->work);
+ 
+@@ -401,6 +459,8 @@ static int dp_altmode_vdm(struct typec_altmode *alt,
+ 				dp->hpd = false;
+ 				sysfs_notify(&dp->alt->dev.kobj, "displayport", "hpd");
+ 			}
++			dp_altmode_arm_hpd_retry(dp);
++			dp_altmode_notify(dp);
+ 			if (dp->plug_prime)
+ 				dp->state = DP_STATE_EXIT_PRIME;
+ 			break;
+@@ -783,6 +843,7 @@ int dp_altmode_probe(struct typec_altmode *alt)
+ 	}
+ 
+ 	INIT_WORK(&dp->work, dp_altmode_work);
++	INIT_DELAYED_WORK(&dp->hpd_retry_work, dp_altmode_hpd_retry_work);
+ 	mutex_init(&dp->lock);
+ 	dp->port = port;
+ 	dp->alt = alt;
+@@ -821,6 +882,7 @@ void dp_altmode_remove(struct typec_altmode *alt)
+ 	struct dp_altmode *dp = typec_altmode_get_drvdata(alt);
+ 
+ 	cancel_work_sync(&dp->work);
++	cancel_delayed_work_sync(&dp->hpd_retry_work);
+ 	typec_altmode_put_plug(dp->plug_prime);
+ 
+ 	if (dp->connector_fwnode) {
+diff --git a/drivers/usb/typec/mux/nb7vpq904m.c b/drivers/usb/typec/mux/nb7vpq904m.c
+index 7554223..7d1f341 100644
+--- a/drivers/usb/typec/mux/nb7vpq904m.c
++++ b/drivers/usb/typec/mux/nb7vpq904m.c
+@@ -10,6 +10,7 @@
+ #include <linux/module.h>
+ #include <linux/regmap.h>
+ #include <linux/bitfield.h>
++#include <linux/of.h>
+ #include <linux/of_graph.h>
+ #include <drm/bridge/aux-bridge.h>
+ #include <linux/usb/typec_dp.h>
+@@ -76,24 +77,78 @@ struct nb7vpq904m {
+ 	enum typec_orientation orientation;
+ 	unsigned long mode;
+ 	unsigned int svid;
++
++	/* [0] = USB, [1] = DP across [NB7_CHNA..NB7_CHND] */
++	u8 eq[2][4];
++	u8 out_comp[2][4];
++	u8 flat_gain[2][4];
++	u8 loss_match[2][4];
+ };
+ 
+-static void nb7vpq904m_set_channel(struct nb7vpq904m *nb7, unsigned int channel, bool dp)
++static void nb7vpq904m_load_tuning_prop(struct device *dev, const char *prop,
++					u8 dst[2][4], u8 max_val)
+ {
+-	u8 eq, out_comp, flat_gain, loss_match;
+-
+-	if (dp) {
+-		eq = NB7_IS_CHAN_AD(channel) ? 0x6 : 0x4;
+-		out_comp = 0x3;
+-		flat_gain = NB7_IS_CHAN_AD(channel) ? 0x2 : 0x1;
+-		loss_match = 0x3;
+-	} else {
+-		eq = 0x4;
+-		out_comp = 0x3;
+-		flat_gain = NB7_IS_CHAN_AD(channel) ? 0x3 : 0x1;
+-		loss_match = NB7_IS_CHAN_AD(channel) ? 0x1 : 0x3;
++	u8 vals[8];
++	int i;
++
++	if (of_property_read_u8_array(dev->of_node, prop, vals, ARRAY_SIZE(vals)))
++		return;
++
++	for (i = 0; i < ARRAY_SIZE(vals); i++) {
++		if (vals[i] > max_val) {
++			dev_warn(dev, "ignoring out-of-range %s[%d]=0x%x\n",
++				 prop, i, vals[i]);
++			return;
++		}
+ 	}
+ 
++	memcpy(dst[0], &vals[0], 4);
++	memcpy(dst[1], &vals[4], 4);
++}
++
++static void nb7vpq904m_init_tuning(struct nb7vpq904m *nb7)
++{
++	struct device *dev = &nb7->client->dev;
++	unsigned int ch;
++
++	for (ch = 0; ch < 4; ch++) {
++		bool ad = NB7_IS_CHAN_AD(ch);
++
++		nb7->eq[0][ch] = 0x4;
++		nb7->out_comp[0][ch] = 0x3;
++		nb7->flat_gain[0][ch] = ad ? 0x3 : 0x1;
++		nb7->loss_match[0][ch] = ad ? 0x1 : 0x3;
++
++		nb7->eq[1][ch] = ad ? 0x6 : 0x4;
++		nb7->out_comp[1][ch] = 0x3;
++		nb7->flat_gain[1][ch] = ad ? 0x2 : 0x1;
++		nb7->loss_match[1][ch] = 0x3;
++	}
++
++	nb7vpq904m_load_tuning_prop(dev, "eq", nb7->eq, 0x7);
++	nb7vpq904m_load_tuning_prop(dev, "flat-gain", nb7->flat_gain, 0x3);
++	nb7vpq904m_load_tuning_prop(dev, "output-comp", nb7->out_comp, 0x3);
++	nb7vpq904m_load_tuning_prop(dev, "loss-match", nb7->loss_match, 0x3);
++
++	dev_info(dev,
++		 "DP tuning eq=[%u,%u,%u,%u] flat_gain=[%u,%u,%u,%u] out_comp=[%u,%u,%u,%u] loss_match=[%u,%u,%u,%u]\n",
++		 nb7->eq[1][0], nb7->eq[1][1], nb7->eq[1][2], nb7->eq[1][3],
++		 nb7->flat_gain[1][0], nb7->flat_gain[1][1],
++		 nb7->flat_gain[1][2], nb7->flat_gain[1][3],
++		 nb7->out_comp[1][0], nb7->out_comp[1][1],
++		 nb7->out_comp[1][2], nb7->out_comp[1][3],
++		 nb7->loss_match[1][0], nb7->loss_match[1][1],
++		 nb7->loss_match[1][2], nb7->loss_match[1][3]);
++}
++
++static void nb7vpq904m_set_channel(struct nb7vpq904m *nb7, unsigned int channel, bool dp)
++{
++	unsigned int row = dp ? 1 : 0;
++	u8 eq = nb7->eq[row][channel];
++	u8 out_comp = nb7->out_comp[row][channel];
++	u8 flat_gain = nb7->flat_gain[row][channel];
++	u8 loss_match = nb7->loss_match[row][channel];
++
+ 	regmap_update_bits(nb7->regmap, EQ_SETTING_REG(channel),
+ 			   EQ_SETTING_MASK, FIELD_PREP(EQ_SETTING_MASK, eq));
+ 	regmap_update_bits(nb7->regmap, OUTPUT_COMPRESSION_AND_POL_REG(channel),
+@@ -434,6 +489,8 @@ static int nb7vpq904m_probe(struct i2c_client *client)
+ 	if (ret)
+ 		goto err_mux_put;
+ 
++	nb7vpq904m_init_tuning(nb7);
++
+ 	ret = regulator_enable(nb7->vcc_supply);
+ 	if (ret)
+ 		dev_warn(dev, "Failed to enable vcc: %d\n", ret);
+-- 
+2.56.1
+

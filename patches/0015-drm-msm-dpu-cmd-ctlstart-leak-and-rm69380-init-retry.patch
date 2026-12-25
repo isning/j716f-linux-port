@@ -1,0 +1,95 @@
+Subject: [PATCH 15/19] drm/msm/dpu1 & panel/rm69380: fix dual-DSI cmd CTL_START/autorefresh & panel init retry
+
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_cmd.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_cmd.c
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_cmd.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_cmd.c
+@@ -478,6 +478,7 @@
+ 		return;
+ 	}
+ 
++	atomic_set(&phys_enc->pending_ctlstart_cnt, 0);
+ 	dpu_encoder_phys_cmd_enable_helper(phys_enc);
+ 	phys_enc->enable_state = DPU_ENC_ENABLED;
+ }
+@@ -569,6 +570,8 @@
+ 		ctl->ops.update_pending_flush_intf(ctl, phys_enc->hw_intf->idx);
+ 	}
+ 
++	atomic_set(&phys_enc->pending_ctlstart_cnt, 0);
++	atomic_set(&phys_enc->pending_kickoff_cnt, 0);
+ 	phys_enc->enable_state = DPU_ENC_DISABLED;
+ }
+ 
+@@ -593,8 +596,9 @@
+ 	 */
+ 	ret = _dpu_encoder_phys_cmd_wait_for_idle(phys_enc);
+ 	if (ret) {
+-		/* force pending_kickoff_cnt 0 to discard failed kickoff */
++		/* force pending_kickoff_cnt and pending_ctlstart_cnt 0 to discard failed kickoff */
+ 		atomic_set(&phys_enc->pending_kickoff_cnt, 0);
++		atomic_set(&phys_enc->pending_ctlstart_cnt, 0);
+ 		DRM_ERROR("failed wait_for_idle: id:%u ret:%d pp:%d\n",
+ 			  DRMID(phys_enc->parent), ret,
+ 			  phys_enc->hw_pp->idx - PINGPONG_0);
+@@ -611,8 +615,6 @@
+ {
+ 	if (!phys_enc)
+ 		return;
+-	if (!dpu_encoder_phys_cmd_is_master(phys_enc))
+-		return;
+ 
+ 	if (phys_enc->has_intf_te) {
+ 		if (!phys_enc->hw_intf->ops.disable_autorefresh)
+@@ -651,6 +653,7 @@
+ 			dpu_encoder_phys_cmd_ctl_start_irq,
+ 			&wait_info);
+ 	if (ret == -ETIMEDOUT) {
++		atomic_set(&phys_enc->pending_ctlstart_cnt, 0);
+ 		DPU_ERROR_CMDENC(cmd_enc, "ctl start interrupt wait failed\n");
+ 		ret = -EINVAL;
+ 	} else if (!ret)
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h
+@@ -202,7 +202,8 @@
+ 
+ static inline int dpu_encoder_phys_inc_pending(struct dpu_encoder_phys *phys)
+ {
+-	atomic_inc_return(&phys->pending_ctlstart_cnt);
++	if (phys->split_role != ENC_ROLE_SLAVE)
++		atomic_inc_return(&phys->pending_ctlstart_cnt);
+ 	return atomic_inc_return(&phys->pending_kickoff_cnt);
+ }
+ 
+diff --git a/drivers/gpu/drm/panel/panel-raydium-rm69380.c b/drivers/gpu/drm/panel/panel-raydium-rm69380.c
+--- a/drivers/gpu/drm/panel/panel-raydium-rm69380.c
++++ b/drivers/gpu/drm/panel/panel-raydium-rm69380.c
+@@ -52,7 +52,7 @@
+ 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+ 	usleep_range(10000, 11000);
+ 	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
+-	msleep(30);
++	msleep(50);
+ }
+ 
+ /*
+@@ -198,9 +198,16 @@
+ 		return ret;
+ 	}
+ 
+-	rm69380_reset(ctx);
+-
+-	ret = rm69380_on(ctx);
++	for (int attempt = 0; attempt < 3; attempt++) {
++		rm69380_reset(ctx);
++		ret = rm69380_on(ctx);
++		if (ret == 0)
++			break;
++		dev_warn(&ctx->dsi[0]->dev,
++			 "panel init attempt %d failed (%d), retrying\n",
++			 attempt + 1, ret);
++		msleep(20);
++	}
+ 	if (ret < 0) {
+ 		gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+ 		regulator_bulk_disable(ARRAY_SIZE(ctx->supplies), ctx->supplies);

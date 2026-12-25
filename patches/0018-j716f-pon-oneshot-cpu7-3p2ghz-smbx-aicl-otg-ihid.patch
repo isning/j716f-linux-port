@@ -1,0 +1,182 @@
+--- a/arch/arm64/boot/dts/qcom/sm8250-lenovo-j716f.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-lenovo-j716f.dts
+@@ -1125,14 +1125,11 @@
+ 		reg = <0x25>;
+ 	};
+ 
++	/* 0x64 is unpopulated nq@64 NFC placeholder in stock TB-J716F DT (NACKs on i2c15). */
+ 	rtc6226: fm-radio@64 {
+ 		compatible = "richwave,rtc6226";
+ 		reg = <0x64>;
+-		interrupts-extended = <&tlmm 51 IRQ_TYPE_EDGE_FALLING>;
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&fm_int_default>;
+-		vdd-supply = <&vreg_bob>;
+-		vio-supply = <&vreg_s4a_1p8>;
++		status = "disabled";
+ 	};
+ 
+ 	/* Four-microphone ADC. Vendor node (base DTB, i2c@884000) uses
+@@ -2078,6 +2075,11 @@
+ 	};
+ };
+ 
++&pon {
++	mode-bootloader = <0x2>;
++	mode-recovery = <0x1>;
++};
++
+ &pon_pwrkey {
+ 	status = "okay";
+ };
+@@ -2394,7 +2396,13 @@
+ };
+ 
+ &usb_1_dwc3 {
+-	dr_mode = "peripheral";
++	dr_mode = "otg";
++	usb-role-switch;
++	role-switch-default-mode = "peripheral";
++};
++
++&usb_1_dwc3_hs_out {
++	remote-endpoint = <&pm8150b_hs_in>;
+ };
+ 
+ &usb_1_hsphy {
+@@ -2615,8 +2623,16 @@
+ 		ports {
+ 			#address-cells = <1>;
+ 			#size-cells = <0>;
++			port@0 { reg = <0>; pm8150b_hs_in: endpoint { remote-endpoint = <&usb_1_dwc3_hs_out>; }; };
+ 			port@1 { reg = <1>; typec_con_ss: endpoint { remote-endpoint = <&redriver_usb_con_ss>; }; };
+ 			port@2 { reg = <2>; typec_con_sbu: endpoint { remote-endpoint = <&redriver_usb_con_sbu>; }; };
+ 		};
+ 	};
+ };
++
++&cpu7_opp_table {
++	cpu7_opp22: opp-3187200000 {
++		opp-hz = /bits/ 64 <3187200000>;
++		opp-peak-kBps = <8368000 51609600>;
++	};
++};
+--- a/drivers/power/supply/qcom_smbx.c
++++ b/drivers/power/supply/qcom_smbx.c
+@@ -1042,7 +1042,7 @@
+ 	{ .addr = SMB5_USBIN_ADAPTER_ALLOW_CFG,
+ 	  .mask = SMB5_USBIN_ADAPTER_ALLOW_MASK,
+ 	  .val = SMB5_USBIN_ADAPTER_ALLOW_5V_TO_9V },
+-	{ .addr = AICL_RERUN_TIME_CFG, .mask = AICL_RERUN_TIME_MASK, .val = 0 },
++	{ .addr = AICL_RERUN_TIME_CFG, .mask = AICL_RERUN_TIME_MASK, .val = 0x3 },
+ 	{ .addr = OTG_CFG, .mask = OTG_EN_SRC_CFG_BIT, .val = 0 },
+ 	{ .addr = SMB5_CHARGE_RCHG_SOC_THRESHOLD_CFG, .mask = 0xff, .val = 98 },
+ 	{ .addr = CHGR_CFG2,
+@@ -1068,7 +1068,7 @@
+ 	{ .addr = USBIN_AICL_OPTIONS_CFG,
+ 	  .mask = SUSPEND_ON_COLLAPSE_USBIN_BIT | USBIN_AICL_RERUN_EN_BIT |
+ 		  USBIN_AICL_ADC_EN_BIT | USBIN_AICL_EN_BIT,
+-	  .val = SUSPEND_ON_COLLAPSE_USBIN_BIT | USBIN_AICL_RERUN_EN_BIT |
++	  .val = SUSPEND_ON_COLLAPSE_USBIN_BIT |
+ 		 USBIN_AICL_ADC_EN_BIT | USBIN_AICL_EN_BIT },
+ 	{ .addr = SMB5_USBIN_CMD_IL, .mask = SMB5_USBIN_SUSPEND_BIT, .val = 0 },
+ 	{ .addr = CHARGING_ENABLE_CMD,
+--- a/drivers/hid/i2c-hid/i2c-hid-core.c
++++ b/drivers/hid/i2c-hid/i2c-hid-core.c
+@@ -321,8 +321,12 @@
+ 	error = i2c_hid_xfer(ihid, ihid->cmdbuf, length,
+ 			     ihid->rawbuf, recv_len + sizeof(__le16));
+ 	if (error) {
+-		dev_err(&ihid->client->dev,
+-			"failed to get a report from device: %d\n", error);
++		if (error == -ENXIO)
++			dev_dbg(&ihid->client->dev,
++				"failed to get a report from detached device: %d\n", error);
++		else
++			dev_err(&ihid->client->dev,
++				"failed to get a report from device: %d\n", error);
+ 		return error;
+ 	}
+ 
+@@ -420,8 +424,12 @@
+ 
+ 	error = i2c_hid_xfer(ihid, ihid->cmdbuf, length, NULL, 0);
+ 	if (error) {
+-		dev_err(&ihid->client->dev,
+-			"failed to set a report to device: %d\n", error);
++		if (error == -ENXIO)
++			dev_dbg(&ihid->client->dev,
++				"failed to set a report to detached device: %d\n", error);
++		else
++			dev_err(&ihid->client->dev,
++				"failed to set a report to device: %d\n", error);
+ 		return error;
+ 	}
+ 
+--- a/drivers/usb/dwc3/core.h
++++ b/drivers/usb/dwc3/core.h
+@@ -1009,6 +1009,7 @@
+ 	void	(*pre_set_role)(struct dwc3 *dwc, enum usb_role role);
+ 	void	(*pre_run_stop)(struct dwc3 *dwc, bool is_on);
+ };
++extern const struct dwc3_glue_ops dwc3_qcom_legacy_glue_ops;
+ 
+ /**
+  * struct dwc3 - representation of our controller
+--- a/drivers/usb/dwc3/core.c
++++ b/drivers/usb/dwc3/core.c
+@@ -2391,6 +2391,11 @@
+ 
+ 	dwc->dev = &pdev->dev;
+ 	dwc->glue_ops = NULL;
++#if IS_ENABLED(CONFIG_USB_DWC3_QCOM)
++	if (pdev->dev.parent && pdev->dev.parent->of_node &&
++	    of_device_is_compatible(pdev->dev.parent->of_node, "qcom,dwc3"))
++		dwc->glue_ops = &dwc3_qcom_legacy_glue_ops;
++#endif
+ 
+ 	probe_data.dwc = dwc;
+ 	probe_data.res = res;
+--- a/drivers/usb/dwc3/dwc3-qcom-legacy.c
++++ b/drivers/usb/dwc3/dwc3-qcom-legacy.c
+@@ -18,6 +18,8 @@
+ #include <linux/platform_device.h>
+ #include <linux/phy/phy.h>
+ #include <linux/usb/of.h>
++#include <linux/usb/role.h>
++#include "core.h"
+ #include <linux/reset.h>
+ #include <linux/iopoll.h>
+ #include <linux/usb/hcd.h>
+@@ -913,6 +915,31 @@
+ 			   NULL)
+ };
+ 
++
++static void dwc3_qcom_legacy_pre_set_role(struct dwc3 *dwc, enum usb_role role)
++{
++	struct dwc3_qcom *qcom = dwc->dev->parent ? dev_get_drvdata(dwc->dev->parent) : NULL;
++
++	if (!qcom || !qcom->qscratch_base || qcom->is_suspended)
++		return;
++	dwc3_qcom_vbus_override_enable(qcom, role != USB_ROLE_HOST);
++}
++
++static void dwc3_qcom_legacy_pre_run_stop(struct dwc3 *dwc, bool is_on)
++{
++	struct dwc3_qcom *qcom = dwc->dev->parent ? dev_get_drvdata(dwc->dev->parent) : NULL;
++
++	if (!is_on || !qcom || !qcom->qscratch_base || qcom->is_suspended)
++		return;
++	dwc3_qcom_vbus_override_enable(qcom, true);
++}
++
++const struct dwc3_glue_ops dwc3_qcom_legacy_glue_ops = {
++	.pre_set_role = dwc3_qcom_legacy_pre_set_role,
++	.pre_run_stop = dwc3_qcom_legacy_pre_run_stop,
++};
++EXPORT_SYMBOL_GPL(dwc3_qcom_legacy_glue_ops);
++
+ static const struct of_device_id dwc3_qcom_of_match[] = {
+ 	{ .compatible = "qcom,dwc3" },
+ 	{ }

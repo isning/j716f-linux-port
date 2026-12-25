@@ -1,0 +1,125 @@
+--- a/drivers/net/wireless/ath/ath11k/core.h	2026-12-14 18:16:32.000000000 +0800
++++ b/drivers/net/wireless/ath/ath11k/core.h	2026-12-16 11:58:17.497887102 +0800
+@@ -1022,6 +1022,7 @@
+ 
+ 	struct ath11k_dbring_cap *db_caps;
+ 	u32 num_db_cap;
++	u64 last_frame_tx_error_jiffies;
+ 
+ 	/* To synchronize 11d scan vdev id */
+ 	struct mutex vdev_id_11d_lock;
+--- a/drivers/net/wireless/ath/ath11k/mac.c	2026-12-14 18:16:32.000000000 +0800
++++ b/drivers/net/wireless/ath/ath11k/mac.c	2026-12-16 11:58:17.499082550 +0800
+@@ -6246,6 +6246,8 @@
+ 
+ 	ret = ath11k_dp_tx(ar, arvif, arsta, skb);
+ 	if (unlikely(ret)) {
++		if (ret == -ENOMEM)
++			ar->ab->last_frame_tx_error_jiffies = jiffies_64;
+ 		ath11k_warn(ar->ab, "failed to transmit frame %d\n", ret);
+ 		ieee80211_free_txskb(ar->hw, skb);
+ 	}
+--- a/drivers/net/wireless/ath/ath11k/wmi.c	2026-12-14 18:16:32.000000000 +0800
++++ b/drivers/net/wireless/ath/ath11k/wmi.c	2026-12-16 11:58:17.500522952 +0800
+@@ -334,9 +334,21 @@
+ 			}), WMI_SEND_TIMEOUT_HZ);
+ 	}
+ 
+-	if (ret == -EAGAIN)
++	if (ret == -EAGAIN) {
++		u64 range_start = jiffies_64 - msecs_to_jiffies(10000);
++
+ 		ath11k_warn(wmi_ab->ab, "wmi command %d timeout\n", cmd_id);
+ 
++		if (ab->last_frame_tx_error_jiffies &&
++		    time_in_range64(ab->last_frame_tx_error_jiffies,
++				    range_start, jiffies_64) &&
++		    !test_bit(ATH11K_FLAG_RECOVERY, &ab->dev_flags) &&
++		    queue_work(ab->workqueue_aux, &ab->reset_work)) {
++			ab->last_frame_tx_error_jiffies = 0;
++			ath11k_err(ab, "Firmware lockup detected. Resetting.\n");
++		}
++	}
++
+ 	if (ret == -ENOBUFS)
+ 		ath11k_warn(wmi_ab->ab, "ce desc not available for wmi command %d\n",
+ 			    cmd_id);
+--- a/drivers/net/wireless/ath/ath11k/pci.c	2026-12-14 18:16:32.000000000 +0800
++++ b/drivers/net/wireless/ath/ath11k/pci.c	2026-12-16 11:58:43.251400329 +0800
+@@ -610,19 +610,19 @@
+ {
+ 	struct ath11k_base *ab = ab_pci->ab;
+ 
+-	pcie_capability_read_word(ab_pci->pdev, PCI_EXP_LNKCTL,
+-				  &ab_pci->link_ctl);
+-
+-	ath11k_dbg(ab, ATH11K_DBG_PCI, "link_ctl 0x%04x L0s %d L1 %d\n",
+-		   ab_pci->link_ctl,
+-		   u16_get_bits(ab_pci->link_ctl, PCI_EXP_LNKCTL_ASPM_L0S),
+-		   u16_get_bits(ab_pci->link_ctl, PCI_EXP_LNKCTL_ASPM_L1));
++	if (!test_and_set_bit(ATH11K_PCI_ASPM_RESTORE, &ab_pci->flags)) {
++		pcie_capability_read_word(ab_pci->pdev, PCI_EXP_LNKCTL,
++					  &ab_pci->link_ctl);
++
++		ath11k_dbg(ab, ATH11K_DBG_PCI, "link_ctl 0x%04x L0s %d L1 %d\n",
++			   ab_pci->link_ctl,
++			   u16_get_bits(ab_pci->link_ctl, PCI_EXP_LNKCTL_ASPM_L0S),
++			   u16_get_bits(ab_pci->link_ctl, PCI_EXP_LNKCTL_ASPM_L1));
++	}
+ 
+ 	/* disable L0s and L1 */
+ 	pcie_capability_clear_word(ab_pci->pdev, PCI_EXP_LNKCTL,
+ 				   PCI_EXP_LNKCTL_ASPMC);
+-
+-	set_bit(ATH11K_PCI_ASPM_RESTORE, &ab_pci->flags);
+ }
+ 
+ static void ath11k_pci_aspm_restore(struct ath11k_pci *ab_pci)
+@@ -822,13 +822,14 @@
+ 
+ 	ab_pci->register_window = 0;
+ 	clear_bit(ATH11K_FLAG_DEVICE_INIT_DONE, &ab->dev_flags);
+-	ath11k_pci_sw_reset(ab_pci->ab, true);
+ 
+-	/* Disable ASPM during firmware download due to problems switching
+-	 * to AMSS state.
++	/* Disable ASPM during reset and firmware download due to problems
++	 * with global reset link drops and switching to AMSS state.
+ 	 */
+ 	ath11k_pci_aspm_disable(ab_pci);
+ 
++	ath11k_pci_sw_reset(ab_pci->ab, true);
++
+ 	ath11k_pci_msi_enable(ab_pci);
+ 
+ 	ret = ath11k_mhi_start(ab_pci);
+@@ -847,8 +848,8 @@
+ {
+ 	struct ath11k_pci *ab_pci = ath11k_pci_priv(ab);
+ 
+-	/* restore aspm in case firmware bootup fails */
+-	ath11k_pci_aspm_restore(ab_pci);
++	/* Keep ASPM disabled across MHI stop and global reset to avoid link drops */
++	ath11k_pci_aspm_disable(ab_pci);
+ 
+ 	ath11k_pci_force_wake(ab_pci->ab);
+ 
+@@ -857,6 +858,9 @@
+ 	ath11k_mhi_stop(ab_pci, is_suspend);
+ 	clear_bit(ATH11K_FLAG_DEVICE_INIT_DONE, &ab->dev_flags);
+ 	ath11k_pci_sw_reset(ab_pci->ab, false);
++
++	/* Restore saved ASPM (L1/L1ss) state once reset completes */
++	ath11k_pci_aspm_restore(ab_pci);
+ }
+ 
+ static int ath11k_pci_hif_suspend(struct ath11k_base *ab)
+@@ -1008,6 +1012,8 @@
+ 		switch (soc_hw_version_major) {
+ 		case 2:
+ 			ab->hw_rev = ATH11K_HW_QCA6390_HW20;
++			/* Disable unstable ASPM L0s while preserving L1/L1ss power saving */
++			pci_disable_link_state(pdev, PCIE_LINK_STATE_L0S);
+ 			break;
+ 		default:
+ 			dev_err(&pdev->dev, "Unsupported QCA6390 SOC hardware version: %d %d\n",

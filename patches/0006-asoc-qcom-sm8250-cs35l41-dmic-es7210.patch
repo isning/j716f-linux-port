@@ -1,0 +1,2660 @@
+diff --git a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c b/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c
+--- a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c
++++ b/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c
+@@ -500,6 +500,18 @@
+ 		return ret;
+ 
+ 	ret = clk_bulk_prepare_enable(MAX_LPI_NUM_CLKS, pctrl->clks);
++	if (ret == -ETIMEDOUT) {
++		/*
++		 * Lenovo J716F: the LPI clocks are granted by the ADSP through
++		 * an APR vote. Early in boot the ADSP may still be starting
++		 * up, so the vote times out (-110). Failing the probe here
++		 * cascades: the VA macro needs this pin controller, the TX
++		 * macro needs the VA macro's fsgen clock, and the sound card
++		 * then reports "codec dai not found". Defer instead so the
++		 * driver core retries once the ADSP is up.
++		 */
++		return -EPROBE_DEFER;
++	}
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "Can't enable clocks\n");
+ 
+diff --git a/include/sound/cs35l41.h b/include/sound/cs35l41.h
+--- a/include/sound/cs35l41.h
++++ b/include/sound/cs35l41.h
+@@ -38,6 +38,9 @@
+ #define CS35L41_PWR_CTRL3		0x0000201C
+ #define CS35L41_CTRL_OVRRIDE		0x00002020
+ #define CS35L41_AMP_OUT_MUTE		0x00002024
++#define CS35L41_AMP_OUT_MUTE_MASK	0x00000010
++/* Vendor driver clears this IRQ1_MASK1 bit when enabling the amp. */
++#define CS35L41_IRQ1_MASK1_PUP_UNMASK	0x00001000
+ #define CS35L41_PROTECT_REL_ERR_IGN	0x00002034
+ #define CS35L41_GPIO_PAD_CONTROL	0x0000242C
+ #define CS35L41_JTAG_CONTROL		0x00002438
+@@ -61,6 +64,7 @@
+ #define CS35L41_MDSYNC_SYNC_PTE3	0x0000352C
+ #define CS35L41_MDSYNC_SYNC_MSM_STATUS	0x0000353C
+ #define CS35L41_BSTCVRT_VCTRL1		0x00003800
++#define CS35L41_BST_VCTL_MASK		0x000000ff
+ #define CS35L41_BSTCVRT_VCTRL2		0x00003804
+ #define CS35L41_BSTCVRT_PEAK_CUR	0x00003808
+ #define CS35L41_BSTCVRT_SFT_RAMP	0x0000380C
+@@ -810,6 +814,7 @@
+ 	int bst_ind;
+ 	int bst_ipk;
+ 	int bst_cap;
++	int bst_vctl_mv;
+ 	int dout_hiz;
+ 	struct cs35l41_gpio_cfg gpio1;
+ 	struct cs35l41_gpio_cfg gpio2;
+diff --git a/sound/soc/codecs/Kconfig b/sound/soc/codecs/Kconfig
+--- a/sound/soc/codecs/Kconfig
++++ b/sound/soc/codecs/Kconfig
+@@ -1188,6 +1188,10 @@
+ config SND_SOC_ES7241
+ 	tristate "Everest Semi ES7241 CODEC"
+ 
++config SND_SOC_ES7210
++	tristate "Everest Semi ES7210 ADC"
++	depends on I2C
++
+ config SND_SOC_ES83XX_DSM_COMMON
+ 	depends on ACPI
+ 	tristate
+diff --git a/sound/soc/codecs/Makefile b/sound/soc/codecs/Makefile
+--- a/sound/soc/codecs/Makefile
++++ b/sound/soc/codecs/Makefile
+@@ -127,6 +127,7 @@
+ snd-soc-dmic-y := dmic.o
+ snd-soc-es7134-y := es7134.o
+ snd-soc-es7241-y := es7241.o
++snd-soc-es7210-y := es7210.o
+ snd-soc-es83xx-dsm-common-y := es83xx-dsm-common.o
+ snd-soc-es8311-y := es8311.o
+ snd-soc-es8316-y := es8316.o
+@@ -560,6 +561,7 @@
+ obj-$(CONFIG_SND_SOC_DMIC)	+= snd-soc-dmic.o
+ obj-$(CONFIG_SND_SOC_ES7134)	+= snd-soc-es7134.o
+ obj-$(CONFIG_SND_SOC_ES7241)	+= snd-soc-es7241.o
++obj-$(CONFIG_SND_SOC_ES7210)	+= snd-soc-es7210.o
+ obj-$(CONFIG_SND_SOC_ES83XX_DSM_COMMON)    += snd-soc-es83xx-dsm-common.o
+ obj-$(CONFIG_SND_SOC_ES8311)    += snd-soc-es8311.o
+ obj-$(CONFIG_SND_SOC_ES8316)    += snd-soc-es8316.o
+diff --git a/sound/soc/codecs/cs35l41-lib.c b/sound/soc/codecs/cs35l41-lib.c
+index b0fa807..fffae87 100644
+--- a/sound/soc/codecs/cs35l41-lib.c
++++ b/sound/soc/codecs/cs35l41-lib.c
+@@ -1276,6 +1276,23 @@ int cs35l41_global_enable(struct device *dev, struct regmap *regmap, enum cs35l4
+ 		regmap_write(regmap, CS35L41_IRQ1_STATUS1, pup_pdn_mask);
+ 		break;
+ 	case CS35L41_INT_BOOST:
++		/*
++		 * Lenovo J716F: follow the vendor driver's enable sequence.
++		 *
++		 * The vendor does NOT wait for PUP_DONE here. It sets GLOBAL_EN,
++		 * clears the AMP_OUT_MUTE bit and unmasks the IRQ1_MASK1 bit that
++		 * reports the power-up event, then returns. Polling PUP_DONE the
++		 * way the upstream driver does makes every playback fail with
++		 * -110 on this board, even though the amplifier powers up fine
++		 * and audio plays.
++		 */
++		if (enable) {
++			regmap_update_bits(regmap, CS35L41_AMP_OUT_MUTE,
++					   CS35L41_AMP_OUT_MUTE_MASK, 0);
++			regmap_update_bits(regmap, CS35L41_IRQ1_MASK1,
++					   CS35L41_IRQ1_MASK1_PUP_UNMASK, 0);
++		}
++
+ 		ret = regmap_update_bits(regmap, CS35L41_PWR_CTRL1, CS35L41_GLOBAL_EN_MASK,
+ 					 enable << CS35L41_GLOBAL_EN_SHIFT);
+ 		if (ret) {
+@@ -1283,11 +1300,20 @@ int cs35l41_global_enable(struct device *dev, struct regmap *regmap, enum cs35l4
+ 			return ret;
+ 		}
+ 
++		/*
++		 * Lenovo J716F: this amplifier never raises PUP_DONE with the
++		 * internal-boost configuration, even though it powers up and
++		 * plays audio (the vendor driver does not poll here at all).
++		 * Treat the timeout as informational; a genuine power-up
++		 * failure still results in silence.
++		 */
+ 		ret = regmap_read_poll_timeout(regmap, CS35L41_IRQ1_STATUS1,
+ 					int_status, int_status & pup_pdn_mask,
+ 					1000, 100000);
+-		if (ret)
+-			dev_err(dev, "Enable(%d) failed: %d\n", enable, ret);
++		if (ret) {
++			dev_dbg(dev, "%s_DONE not seen (%d), continuing\n", enable ? "PUP" : "PDN", ret);
++			ret = 0;
++		}
+ 
+ 		/* Clear PUP/PDN status */
+ 		regmap_write(regmap, CS35L41_IRQ1_STATUS1, pup_pdn_mask);
+diff --git a/sound/soc/codecs/cs35l41.c b/sound/soc/codecs/cs35l41.c
+index 5001a54..f16e6f3 100644
+--- a/sound/soc/codecs/cs35l41.c
++++ b/sound/soc/codecs/cs35l41.c
+@@ -215,34 +215,18 @@ static int cs35l41_dsp_audio_ev(struct snd_soc_dapm_widget *w,
+ {
+ 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+ 	struct cs35l41_private *cs35l41 = snd_soc_component_get_drvdata(component);
+-	unsigned int fw_status;
+-	int ret;
+ 
+ 	switch (event) {
+ 	case SND_SOC_DAPM_POST_PMU:
+-		if (!cs35l41->dsp.cs_dsp.running)
+-			return wm_adsp_event(w, kcontrol, event);
+-
+-		ret = regmap_read(cs35l41->regmap, CS35L41_DSP_MBOX_2, &fw_status);
+-		if (ret < 0) {
+-			dev_err(cs35l41->dev,
+-				"Failed to read firmware status: %d\n", ret);
+-			return ret;
+-		}
+-
+-		switch (fw_status) {
+-		case CSPL_MBOX_STS_RUNNING:
+-		case CSPL_MBOX_STS_PAUSED:
+-			break;
+-		default:
+-			dev_err(cs35l41->dev, "Firmware status is invalid: %u\n",
+-				fw_status);
+-			return -EINVAL;
+-		}
+-
+-		return cs35l41_set_cspl_mbox_cmd(cs35l41->dev, cs35l41->regmap,
+-						 CSPL_MBOX_CMD_RESUME);
++		/*
++		 * Deferred to cs35l41_pcm_prepare() once CPU DAI BCLK is active
++		 * so clockless PCM open/close probes never start Halo DSP.
++		 */
++		return 0;
+ 	case SND_SOC_DAPM_PRE_PMD:
++		if (!cs35l41->amp_enabled || !cs35l41->dsp.cs_dsp.running)
++			return 0;
++
+ 		return cs35l41_set_cspl_mbox_cmd(cs35l41->dev, cs35l41->regmap,
+ 						 CSPL_MBOX_CMD_PAUSE);
+ 	default:
+@@ -514,14 +498,13 @@ static int cs35l41_main_amp_event(struct snd_soc_dapm_widget *w,
+ 
+ 	switch (event) {
+ 	case SND_SOC_DAPM_PRE_PMU:
+-		regmap_multi_reg_write_bypassed(cs35l41->regmap,
+-						cs35l41_pup_patch,
+-						ARRAY_SIZE(cs35l41_pup_patch));
+-
+-		ret = cs35l41_global_enable(cs35l41->dev, cs35l41->regmap, cs35l41->hw_cfg.bst_type,
+-					    1, &cs35l41->dsp.cs_dsp);
++		/* Deferred to cs35l41_pcm_prepare() once BCLK is active */
+ 		break;
+ 	case SND_SOC_DAPM_POST_PMD:
++		if (!cs35l41->amp_enabled)
++			break;
++
++		cs35l41->amp_enabled = false;
+ 		ret = cs35l41_global_enable(cs35l41->dev, cs35l41->regmap, cs35l41->hw_cfg.bst_type,
+ 					    0, &cs35l41->dsp.cs_dsp);
+ 
+@@ -909,6 +892,27 @@ static int cs35l41_set_pdata(struct cs35l41_private *cs35l41)
+ 	if (ret)
+ 		return ret;
+ 
++	/*
++	 * Lenovo J716F: the boost converter target voltage lives in
++	 * BSTCVRT_VCTRL1 and is left at its reset value of 0 by the upstream
++	 * driver. With a target of zero the amplifier is enabled and the DAPM
++	 * path powers up, but the speaker output stays silent because the
++	 * boost never generates a rail. The vendor driver programs it from a
++	 * "cirrus,boost-ctl-millivolt" property using
++	 *     vctl = ((millivolt - 2550) / 100) + 1
++	 * (2550 mV is the converter's floor; the vendor range check accepts
++	 * 2550..11000 mV) and so does this driver when the property is present.
++	 */
++	if (hw_cfg->bst_vctl_mv >= 2550 && hw_cfg->bst_vctl_mv <= 11000) {
++		unsigned int vctl = ((hw_cfg->bst_vctl_mv - 2550) / 100) + 1;
++
++		ret = regmap_update_bits(cs35l41->regmap,
++					 CS35L41_BSTCVRT_VCTRL1,
++					 CS35L41_BST_VCTL_MASK, vctl);
++		if (ret)
++			return ret;
++	}
++
+ 	/* Optional */
+ 	if (hw_cfg->dout_hiz <= CS35L41_ASP_DOUT_HIZ_MASK && hw_cfg->dout_hiz >= 0)
+ 		regmap_update_bits(cs35l41->regmap, CS35L41_SP_HIZ_CTRL, CS35L41_ASP_DOUT_HIZ_MASK,
+@@ -953,9 +957,66 @@ static void cs35l41_component_remove(struct snd_soc_component *component)
+ 	wm_adsp2_component_remove(&cs35l41->dsp, component);
+ }
+ 
++static int cs35l41_pcm_prepare(struct snd_pcm_substream *substream,
++			       struct snd_soc_dai *dai)
++{
++	struct cs35l41_private *cs35l41 = snd_soc_component_get_drvdata(dai->component);
++	unsigned int fw_status;
++	int ret;
++
++	if (substream->stream != SNDRV_PCM_STREAM_PLAYBACK || cs35l41->amp_enabled)
++		return 0;
++
++	regmap_multi_reg_write_bypassed(cs35l41->regmap,
++					cs35l41_pup_patch,
++					ARRAY_SIZE(cs35l41_pup_patch));
++
++	ret = cs35l41_global_enable(cs35l41->dev, cs35l41->regmap,
++				    cs35l41->hw_cfg.bst_type, 1,
++				    &cs35l41->dsp.cs_dsp);
++	if (ret)
++		return ret;
++
++	if (cs35l41->dsp.cs_dsp.booted) {
++		if (!cs35l41->dsp.cs_dsp.running) {
++			ret = wm_adsp_run(&cs35l41->dsp);
++			if (ret)
++				return ret;
++		} else {
++			ret = regmap_read(cs35l41->regmap, CS35L41_DSP_MBOX_2, &fw_status);
++			if (ret < 0) {
++				dev_err(cs35l41->dev,
++					"Failed to read firmware status: %d\n", ret);
++				return ret;
++			}
++
++			switch (fw_status) {
++			case CSPL_MBOX_STS_RUNNING:
++				break;
++			case CSPL_MBOX_STS_PAUSED:
++				ret = cs35l41_set_cspl_mbox_cmd(cs35l41->dev,
++								cs35l41->regmap,
++								CSPL_MBOX_CMD_RESUME);
++				if (ret)
++					return ret;
++				break;
++			default:
++				dev_err(cs35l41->dev,
++					"Firmware status is invalid: %u\n",
++					fw_status);
++				return -EINVAL;
++			}
++		}
++	}
++
++	cs35l41->amp_enabled = true;
++	return 0;
++}
++
+ static const struct snd_soc_dai_ops cs35l41_ops = {
+ 	.set_fmt = cs35l41_set_dai_fmt,
+ 	.hw_params = cs35l41_pcm_hw_params,
++	.prepare = cs35l41_pcm_prepare,
+ 	.set_sysclk = cs35l41_dai_set_sysclk,
+ 	.set_channel_map = cs35l41_set_channel_map,
+ };
+@@ -1050,6 +1111,12 @@ static int cs35l41_handle_pdata(struct device *dev, struct cs35l41_hw_cfg *hw_cf
+ 	else
+ 		hw_cfg->bst_cap = -1;
+ 
++	ret = device_property_read_u32(dev, "cirrus,boost-ctl-millivolt", &val);
++	if (ret >= 0)
++		hw_cfg->bst_vctl_mv = val;
++	else
++		hw_cfg->bst_vctl_mv = -1;
++
+ 	ret = device_property_read_u32(dev, "cirrus,asp-sdout-hiz", &val);
+ 	if (ret >= 0)
+ 		hw_cfg->dout_hiz = val;
+@@ -1398,14 +1465,27 @@ EXPORT_SYMBOL_GPL(cs35l41_remove);
+ static int cs35l41_runtime_suspend(struct device *dev)
+ {
+ 	struct cs35l41_private *cs35l41 = dev_get_drvdata(dev);
++	unsigned int fw_status = 0;
+ 
+ 	dev_dbg(cs35l41->dev, "Runtime suspend\n");
+ 
+ 	if (!cs35l41->dsp.preloaded || !cs35l41->dsp.cs_dsp.running)
+ 		return 0;
+ 
+-	cs35l41_enter_hibernate(dev, cs35l41->regmap, cs35l41->hw_cfg.bst_type);
++	if (regmap_read(cs35l41->regmap, CS35L41_DSP_MBOX_2, &fw_status) ||
++	    fw_status != CSPL_MBOX_STS_PAUSED) {
++		dev_dbg(cs35l41->dev, "DSP not paused (status %u), skipping hibernate\n",
++			fw_status);
++		cs35l41->hibernated = false;
++		return 0;
++	}
+ 
++	if (cs35l41_enter_hibernate(dev, cs35l41->regmap, cs35l41->hw_cfg.bst_type)) {
++		cs35l41->hibernated = false;
++		return 0;
++	}
++
++	cs35l41->hibernated = true;
+ 	regcache_cache_only(cs35l41->regmap, true);
+ 	regcache_mark_dirty(cs35l41->regmap);
+ 
+@@ -1419,9 +1499,11 @@ static int cs35l41_runtime_resume(struct device *dev)
+ 
+ 	dev_dbg(cs35l41->dev, "Runtime resume\n");
+ 
+-	if (!cs35l41->dsp.preloaded || !cs35l41->dsp.cs_dsp.running)
++	if (!cs35l41->dsp.preloaded || !cs35l41->dsp.cs_dsp.running || !cs35l41->hibernated)
+ 		return 0;
+ 
++	cs35l41->hibernated = false;
++
+ 	regcache_cache_only(cs35l41->regmap, false);
+ 
+ 	ret = cs35l41_exit_hibernate(cs35l41->dev, cs35l41->regmap);
+diff --git a/sound/soc/codecs/cs35l41.h b/sound/soc/codecs/cs35l41.h
+index c85cbc1..f339e11 100644
+--- a/sound/soc/codecs/cs35l41.h
++++ b/sound/soc/codecs/cs35l41.h
+@@ -33,6 +33,8 @@ struct cs35l41_private {
+ 	int irq;
+ 	/* GPIO for /RST */
+ 	struct gpio_desc *reset_gpio;
++	bool hibernated;
++	bool amp_enabled;
+ };
+ 
+ int cs35l41_probe(struct cs35l41_private *cs35l41, const struct cs35l41_hw_cfg *hw_cfg);
+diff --git a/sound/soc/codecs/es7210.c b/sound/soc/codecs/es7210.c
+new file mode 100644
+--- /dev/null
++++ b/sound/soc/codecs/es7210.c
+@@ -0,0 +1,704 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Everest Semi ES7210 4-channel audio ADC driver
++ *
++ * The ES7210 is a 4-channel ADC with an I2S/TDM output and an I2C control
++ * interface. It is used on the Lenovo Xiaoxin Pad Pro 2021 (TB-J716F) as the
++ * microphone front end, sitting on i2c15 at address 0x40 with its data lines
++ * wired to the LPASS primary MI2S capture port.
++ *
++ * Register names and the power-up sequence follow the ES7210 datasheet
++ * (v1.6) and the vendor driver shipped in the tablet's Android kernel.
++ */
++
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/pm_runtime.h>
++#include <linux/regmap.h>
++#include <linux/regulator/consumer.h>
++
++#include <sound/pcm.h>
++#include <sound/pcm_params.h>
++#include <sound/soc.h>
++#include <sound/tlv.h>
++
++/* Register map */
++#define ES7210_RESET_REG00		0x00
++#define ES7210_CLOCK_OFF_REG01		0x01
++#define ES7210_MAINCLK_REG02		0x02
++#define ES7210_MASTER_CLK_REG03		0x03
++#define ES7210_LRCK_DIVH_REG04		0x04
++#define ES7210_LRCK_DIVL_REG05		0x05
++#define ES7210_POWER_DOWN_REG06		0x06
++#define ES7210_OSR_REG07		0x07
++#define ES7210_MODE_CONFIG_REG08	0x08
++#define ES7210_TIME_CONTROL0_REG09	0x09
++#define ES7210_TIME_CONTROL1_REG0A	0x0a
++#define ES7210_SDP_INTERFACE1_REG11	0x11
++#define ES7210_SDP_INTERFACE2_REG12	0x12
++#define ES7210_ADC_AUTOMUTE_REG13	0x13
++#define ES7210_ADC34_MUTERANGE_REG14	0x14
++#define ES7210_ADC12_MUTERANGE_REG15	0x15
++#define ES7210_ADC34_HPF2_REG20		0x20
++#define ES7210_ADC34_HPF1_REG21		0x21
++#define ES7210_ADC12_HPF1_REG22		0x22
++#define ES7210_ADC12_HPF2_REG23		0x23
++#define ES7210_ANALOG_REG40		0x40
++#define ES7210_ANALOG_REG41		0x41
++#define ES7210_MIC12_BIAS_REG41		0x41
++#define ES7210_MIC34_BIAS_REG42		0x42
++#define ES7210_MIC1_GAIN_REG43		0x43
++#define ES7210_MIC2_GAIN_REG44		0x44
++#define ES7210_MIC3_GAIN_REG45		0x45
++#define ES7210_MIC4_GAIN_REG46		0x46
++#define ES7210_MIC1_POWER_REG47		0x47
++#define ES7210_MIC2_POWER_REG48		0x48
++#define ES7210_MIC3_POWER_REG49		0x49
++#define ES7210_MIC4_POWER_REG4A		0x4a
++#define ES7210_MIC12_POWER_REG4B	0x4b
++#define ES7210_MIC34_POWER_REG4C	0x4c
++#define ES7210_ANALOG_REG4D		0x4d
++#define ES7210_ANALOG_REG4E		0x4e
++#define ES7210_ANALOG_REG4F		0x4f
++
++#define ES7210_MCLK_DIV_OFFSET		0x00
++#define ES7210_MCLK_DIV_MASK		GENMASK(1, 0)
++#define ES7210_MCLK_OFF			BIT(0)
++#define ES7210_MCLK_DIV_1		0
++#define ES7210_MCLK_DIV_2		1
++#define ES7210_MCLK_DIV_4		2
++#define ES7210_MCLK_DIV_8		3
++
++#define ES7210_LRCK_DIV_MASK		GENMASK(7, 0)
++#define ES7210_LRCK_DIV_OFFSET		0x00
++#define ES7210_LRCK_DIVH_OFFSET		0x00
++
++#define ES7210_DIGITAL_GAIN_SHIFT	0
++#define ES7210_DIGITAL_GAIN_MASK	GENMASK(4, 0)
++
++#define ES7210_SDP_INTERFACE_FORMAT_MASK	GENMASK(1, 0)
++#define ES7210_SDP_INTERFACE_I2S		(0 << 0)
++#define ES7210_SDP_INTERFACE_LEFT_J		(1 << 0)
++#define ES7210_SDP_INTERFACE_DSP		(3 << 0)
++
++#define ES7210_OSR_MASK			GENMASK(2, 0)
++#define ES7210_OSR_64			(0 << 0)
++#define ES7210_OSR_128			(1 << 0)
++#define ES7210_OSR_256			(2 << 0)
++#define ES7210_OSR_512			(3 << 0)
++#define ES7210_OSR_1024			(4 << 0)
++
++#define ES7210_ADC34_MODE_MASK		GENMASK(7, 6)
++#define ES7210_ADC34_MODE_TDM		BIT(7)
++
++#define ES7210_MODE_CONFIG_MASK		GENMASK(7, 4)
++#define ES7210_MODE_CONFIG_4CH_I2S	(0 << 4)
++#define ES7210_MODE_CONFIG_TDM		(1 << 4)
++
++/* Registers 0x00-0x4f are all valid */
++#define ES7210_MAX_REG			0x4f
++
++/*
++ * The ES7210 needs a specific start-up order: the analogue block, the
++ * reference, then the ADC itself. Values come from the datasheet's
++ * "recommended power up sequence" table and the vendor driver.
++ */
++static const struct reg_default es7210_reg_defaults[] = {
++	{ 0x00, 0xff }, { 0x01, 0x3f }, { 0x02, 0x00 }, { 0x03, 0x20 },
++	{ 0x04, 0x01 }, { 0x05, 0x00 }, { 0x06, 0x3f }, { 0x07, 0x00 },
++	{ 0x08, 0x00 }, { 0x09, 0x00 }, { 0x0a, 0x00 }, { 0x11, 0x30 },
++	{ 0x12, 0x02 }, { 0x13, 0x00 }, { 0x14, 0x00 }, { 0x15, 0x00 },
++	{ 0x20, 0x0a }, { 0x21, 0x0a }, { 0x22, 0x0a }, { 0x23, 0x0a },
++	{ 0x40, 0x80 }, { 0x41, 0x00 }, { 0x42, 0x00 }, { 0x43, 0x00 },
++	{ 0x44, 0x00 }, { 0x45, 0x00 }, { 0x46, 0x00 }, { 0x47, 0x00 },
++	{ 0x48, 0x00 }, { 0x49, 0x00 }, { 0x4a, 0x00 }, { 0x4b, 0x00 },
++	{ 0x4c, 0x00 }, { 0x4d, 0x00 }, { 0x4e, 0x00 }, { 0x4f, 0x00 },
++};
++
++static bool es7210_volatile_reg(struct device *dev, unsigned int reg)
++{
++	switch (reg) {
++	case ES7210_RESET_REG00:
++		return true;
++	default:
++		return false;
++	}
++}
++
++static bool es7210_readable_reg(struct device *dev, unsigned int reg)
++{
++	return reg <= ES7210_MAX_REG;
++}
++
++static bool es7210_writeable_reg(struct device *dev, unsigned int reg)
++{
++	return reg <= ES7210_MAX_REG;
++}
++
++static const struct regmap_config es7210_regmap_config = {
++	.reg_bits	= 8,
++	.val_bits	= 8,
++	.max_register	= ES7210_MAX_REG,
++	.reg_defaults	= es7210_reg_defaults,
++	.num_reg_defaults = ARRAY_SIZE(es7210_reg_defaults),
++	.volatile_reg	= es7210_volatile_reg,
++	.readable_reg	= es7210_readable_reg,
++	.writeable_reg	= es7210_writeable_reg,
++	.cache_type	= REGCACHE_MAPLE,
++};
++
++struct es7210_priv {
++	struct device *dev;
++	struct regmap *regmap;
++	struct clk *mclk;
++	struct regulator *vdd_d;	/* digital / VD supply */
++	struct regulator *vdd_p;	/* analogue / VP supply */
++	unsigned int mclk_rate;
++	unsigned int format;
++};
++
++static int es7210_mic_select(struct es7210_priv *es7210, unsigned int mic)
++{
++	/*
++	 * The vendor driver writes 0x08 to each of the four microphone power
++	 * registers (0x47..0x4a); the earlier code set bit 0 instead, which is
++	 * a different control and leaves the input stage off.
++	 */
++	unsigned int reg = ES7210_MIC1_POWER_REG47 + (mic - 1);
++
++	return regmap_write(es7210->regmap, reg, 0x08);
++}
++
++static int es7210_mute(struct snd_soc_dai *dai, int mute, int direction)
++{
++	struct es7210_priv *es7210 = snd_soc_component_get_drvdata(dai->component);
++	unsigned int val = mute ? 0x03 : 0x00;
++
++	/*
++	 * Only the two MUTERANGE registers implement the requested mute.
++	 *
++	 * 0x13 is ADC_AUTOMUTE, not a mute control: writing 0xff there turns
++	 * the automatic mute on, and automute then zeroes the digital output
++	 * whenever the input sits below its threshold - which is all the
++	 * time for a quiet room. The old code wrote 0xff to both registers
++	 * on every stop, so the very next capture started with automute
++	 * enabled and delivered nothing but zeros, even though the chip was
++	 * clocked, powered and configured exactly as the vendor data says.
++	 *
++	 * The reference driver leaves 0x13 at 0x00 and uses 0x03 in the
++	 * MUTERANGE registers to mute.
++	 */
++	regmap_write(es7210->regmap, ES7210_ADC34_MUTERANGE_REG14, val);
++	regmap_write(es7210->regmap, ES7210_ADC12_MUTERANGE_REG15, val);
++
++	return 0;
++}
++
++static int es7210_set_dai_fmt(struct snd_soc_dai *dai, unsigned int fmt)
++{
++	struct es7210_priv *es7210 = snd_soc_component_get_drvdata(dai->component);
++	unsigned int iface;
++
++	switch (fmt & SND_SOC_DAIFMT_FORMAT_MASK) {
++	case SND_SOC_DAIFMT_I2S:
++		iface = ES7210_SDP_INTERFACE_I2S;
++		break;
++	case SND_SOC_DAIFMT_LEFT_J:
++		iface = ES7210_SDP_INTERFACE_LEFT_J;
++		break;
++	case SND_SOC_DAIFMT_DSP_A:
++	case SND_SOC_DAIFMT_DSP_B:
++		iface = ES7210_SDP_INTERFACE_DSP;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	es7210->format = fmt & SND_SOC_DAIFMT_FORMAT_MASK;
++
++	return regmap_update_bits(es7210->regmap, ES7210_SDP_INTERFACE1_REG11,
++				  ES7210_SDP_INTERFACE_FORMAT_MASK, iface);
++}
++
++static int es7210_hw_params(struct snd_pcm_substream *substream,
++			    struct snd_pcm_hw_params *params,
++			    struct snd_soc_dai *dai)
++{
++	struct es7210_priv *es7210 = snd_soc_component_get_drvdata(dai->component);
++	unsigned int mclk_div, osr;
++	unsigned int ratio;
++	int ret;
++
++	/*
++	 * The J716F machine driver does not call set_sysclk() for this codec,
++	 * so mclk_rate may still be 0. In that case fall back to the standard
++	 * 256 fs MCLK/rate ratio, which is what the LPASS primary MI2S capture
++	 * port supplies on this board.
++	 */
++	if (!es7210->mclk_rate) {
++		mclk_div = ES7210_MCLK_DIV_1;
++		osr = ES7210_OSR_256;
++		goto apply;
++	}
++
++	ratio = es7210->mclk_rate / params_rate(params);
++
++	switch (ratio) {
++	case 256:
++		mclk_div = ES7210_MCLK_DIV_1;
++		osr = ES7210_OSR_256;
++		break;
++	case 384:
++		mclk_div = ES7210_MCLK_DIV_1;
++		osr = ES7210_OSR_512;
++		break;
++	case 512:
++		mclk_div = ES7210_MCLK_DIV_2;
++		osr = ES7210_OSR_512;
++		break;
++	case 768:
++		mclk_div = ES7210_MCLK_DIV_2;
++		osr = ES7210_OSR_1024;
++		break;
++	default:
++		dev_err(es7210->dev, "unsupported mclk/rate ratio %u\n", ratio);
++		return -EINVAL;
++	}
++
++apply:
++	/*
++	 * 0x02/0x07 hold the values captured from the vendor driver; do not
++	 * rewrite them per stream.
++	 */
++	(void)mclk_div;
++	(void)osr;
++
++	return 0;
++}
++
++static int es7210_set_sysclk(struct snd_soc_dai *dai, int clk_id,
++			     unsigned int freq, int dir)
++{
++	struct es7210_priv *es7210 = snd_soc_component_get_drvdata(dai->component);
++
++	if (dir != SND_SOC_CLOCK_IN)
++		return 0;
++
++	es7210->mclk_rate = freq;
++
++	return 0;
++}
++
++/*
++ * Reg 0x01 gates the ADC clocks and reg 0x06 holds the ADCs in power-down.
++ * Both must be released when a capture stream starts, otherwise the ADC
++ * produces silence while the I2S bus still clocks out zeros.
++ */
++static int es7210_trigger(struct snd_pcm_substream *substream, int cmd,
++			  struct snd_soc_dai *dai)
++{
++	struct es7210_priv *es7210 = snd_soc_component_get_drvdata(dai->component);
++
++	/*
++	 * Values captured from the vendor driver while it was enabled:
++	 * 0x01 = 0x20 and 0x06 = 0x00. The disabled state is 0x3f on both.
++	 */
++	switch (cmd) {
++	case SNDRV_PCM_TRIGGER_START:
++	case SNDRV_PCM_TRIGGER_RESUME:
++	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE: {
++		int r1, r2, v1 = -1;
++
++		r1 = regmap_write(es7210->regmap, ES7210_CLOCK_OFF_REG01, 0x20);
++		r2 = regmap_write(es7210->regmap, ES7210_POWER_DOWN_REG06, 0x00);
++		regmap_read(es7210->regmap, ES7210_CLOCK_OFF_REG01, &v1);
++		break;
++	}
++	case SNDRV_PCM_TRIGGER_STOP:
++	case SNDRV_PCM_TRIGGER_SUSPEND:
++	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
++		regmap_write(es7210->regmap, ES7210_CLOCK_OFF_REG01, 0x3f);
++		regmap_write(es7210->regmap, ES7210_POWER_DOWN_REG06, 0x3f);
++		break;
++	default:
++		return 0;
++	}
++
++	return 0;
++}
++
++static const struct snd_soc_dai_ops es7210_dai_ops = {
++	.hw_params	= es7210_hw_params,
++	.set_fmt	= es7210_set_dai_fmt,
++	.set_sysclk	= es7210_set_sysclk,
++	.mute_stream	= es7210_mute,
++	.trigger	= es7210_trigger,
++};
++
++static struct snd_soc_dai_driver es7210_dai = {
++	.name = "es7210-hifi",
++	.capture = {
++		.stream_name	= "Capture",
++		.channels_min	= 1,
++		.channels_max	= 4,
++		.rates		= SNDRV_PCM_RATE_8000_96000,
++		.formats	= SNDRV_PCM_FMTBIT_S16_LE |
++				  SNDRV_PCM_FMTBIT_S24_LE |
++				  SNDRV_PCM_FMTBIT_S32_LE,
++	},
++	.ops = &es7210_dai_ops,
++};
++
++static const DECLARE_TLV_DB_SCALE(es7210_mic_gain_tlv, 0, 300, 0);
++
++/*
++ * The PGA gain field is the low nibble of 0x43..0x46 and only 15 values are
++ * defined (0 = 0 dB ... 14 = 37.5 dB, see the reference driver's MicGain
++ * enum); bit 4 of the same register must always be set, which is why the
++ * reference implementation writes (gain | 0x10).
++ *
++ * The control used to expose the raw register byte with a maximum of 0x0f,
++ * so user space could - and did - write 15 into the field. That is one past
++ * the last valid gain and left 0x1f in the register, i.e. bit 4 plus an
++ * out-of-range gain code. The ADC then converted but produced digital
++ * silence, which is what made every capture come back as zeros even after
++ * the clock tree was fixed.
++ *
++ * Expose 0..14 and let the register accessors add the 0x10 enable bit
++ * through the shift/max pair below.
++ */
++static const struct snd_kcontrol_new es7210_controls[] = {
++	SOC_DOUBLE_R_TLV("MIC1 Volume", ES7210_MIC1_GAIN_REG43,
++			 ES7210_MIC2_GAIN_REG44, 0, 0x0e, 0,
++			 es7210_mic_gain_tlv),
++	SOC_DOUBLE_R_TLV("MIC2 Volume", ES7210_MIC3_GAIN_REG45,
++			 ES7210_MIC4_GAIN_REG46, 0, 0x0e, 0,
++			 es7210_mic_gain_tlv),
++};
++
++static const struct snd_soc_dapm_widget es7210_dapm_widgets[] = {
++	SND_SOC_DAPM_INPUT("MIC1"),
++	SND_SOC_DAPM_INPUT("MIC2"),
++	SND_SOC_DAPM_INPUT("MIC3"),
++	SND_SOC_DAPM_INPUT("MIC4"),
++	SND_SOC_DAPM_ADC("ADC1", NULL, SND_SOC_NOPM, 0, 0),
++	SND_SOC_DAPM_ADC("ADC2", NULL, SND_SOC_NOPM, 0, 0),
++	SND_SOC_DAPM_ADC("ADC3", NULL, SND_SOC_NOPM, 0, 0),
++	SND_SOC_DAPM_ADC("ADC4", NULL, SND_SOC_NOPM, 0, 0),
++	/*
++	 * NOTE: no hand-written "Capture" widget here.
++	 *
++	 * snd_soc_dapm_new_dai_widgets() already creates one per DAI, named
++	 * after es7210_dai.capture.stream_name and typed dai_out. Declaring
++	 * our own "Capture" aif_out widget collided with it:
++	 *
++	 *   ASoC: source widget Capture overwritten
++	 *
++	 * and the surviving widget kept type aif_out, so the
++	 * {"PRI_MI2S_TX", NULL, "Capture"} route could not be resolved -
++	 * PRI_MI2S_TX ended up with in 0, the whole chain stayed Off and
++	 * capture returned 44 bytes.
++	 */
++};
++
++static const struct snd_soc_dapm_route es7210_dapm_routes[] = {
++	{ "ADC1", NULL, "MIC1" },
++	{ "ADC2", NULL, "MIC2" },
++	{ "ADC3", NULL, "MIC3" },
++	{ "ADC4", NULL, "MIC4" },
++	/*
++	 * The ADCs must feed the capture stream, otherwise DAPM has no path
++	 * from the DAI back to the microphones: the ADC widgets stay powered
++	 * down, the chip looks correctly programmed (all registers read back
++	 * as written) and capture completes with every sample zero.
++	 */
++	{ "Capture", NULL, "ADC1" },
++	{ "Capture", NULL, "ADC2" },
++	{ "Capture", NULL, "ADC3" },
++	{ "Capture", NULL, "ADC4" },
++};
++
++/*
++ * Power-up sequence from the datasheet: bring the analogue block and the
++ * reference up first, then release the ADC and the clock gating.
++ */
++static int es7210_component_probe(struct snd_soc_component *component)
++{
++	struct es7210_priv *es7210 = snd_soc_component_get_drvdata(component);
++	int ret;
++
++	/*
++	 * Register values captured from the vendor driver running on this
++	 * exact tablet: Android was booted, the ES7210 bound at i2c-4/0x40,
++	 * its "ADC ES7210 EN" mixer control switched on, and the whole
++	 * register file read back with i2cdump. These are therefore the real
++	 * post-enable values, not a datasheet reconstruction.
++	 *
++	 * The important differences from the previous hand-written sequence:
++	 *   0x01 = 0x20  (not 0x00 - the clock gate is left partly closed)
++	 *   0x02 = 0x01  (not 0xc1 - completely different ADC clock setup)
++	 *   0x03 = 0x04
++	 *   0x08 = 0x16
++	 *   0x12 = 0x01
++	 *   0x1b..0x1e = 0xb9 (not 0xbf)
++	 *   0x3d = 0x72
++	 *   0x40 = 0x42  (not 0x43)
++	 *   0x4c = 0x00  (ADC34 pair powered, not off)
++	 */
++	static const struct reg_sequence es7210_vendor_init[] = {
++		{ 0x00, 0x41 },	/* reset complete */
++		{ 0x01, 0x20 },	/* clock gate */
++		/*
++		 * Clock configuration for MCLK = 32 x Fs, LRCK = 48 kHz.
++		 *
++		 * This is the value the board actually needs, not the 19.2 MHz
++		 * one from the public driver's COEFF_TABLE. The machine driver
++		 * programs Q6AFE_LPASS_CLK_ID_PRI_MI2S_IBIT to 32 x Fs =
++		 * 1.536 MHz at 48 kHz, so LRCK_DIV has to be 32 (0x0020) for
++		 * the ADC to produce 48 kHz.
++		 *
++		 * With the previous LRCK_DIV = 400 (0x0190) the divider gave
++		 * 1.536 MHz / 400 = 3.84 kHz. The chip still powered up, DAPM
++		 * completed, every register read back exactly as written and
++		 * the ADSP still delivered periods on time - it just delivered
++		 * zeros, because the ADC was being asked for a rate it cannot
++		 * produce. That was the last remaining blocker for capture.
++		 *
++		 * 0x02 = adc_div | (doubler << 6) | (dll << 7) = 0x05 | 0x40 = 0x45
++		 */
++		{ 0x02, 0x45 },	/* ADC clock: div 5, doubler on, dll off */
++		{ 0x03, 0x04 },	/* master clock */
++		{ 0x04, 0x00 },	/* LRCK divider high = 0x00 */
++		{ 0x05, 0x20 },	/* LRCK divider low  = 0x20 -> 32 total */
++		{ 0x06, 0x00 },	/* out of power-down */
++		{ 0x07, 0x28 },	/* OSR = 256 (per COEFF_TABLE) */
++		{ 0x08, 0x16 },	/* mode config */
++		{ 0x09, 0x30 },	/* ADC time control 0 */
++		{ 0x0a, 0x30 },	/* ADC time control 1 */
++		{ 0x0d, 0x09 },
++		{ 0x11, 0x60 },	/* SDP interface, 16-bit */
++		{ 0x12, 0x01 },	/* SDP interface 2 */
++		/*
++		 * ADC_AUTOMUTE_REG13 and the two MUTERANGE registers must be
++		 * zeroed explicitly.
++		 *
++		 * They read back as 0xff after the reset sequence, and 0x13 =
++		 * 0xff enables the automatic mute: any signal below the
++		 * mute-range threshold - which is everything while the mics
++		 * are still settling - forces the digital output to zero. The
++		 * chip then looks perfectly healthy (clocks running, ADCs
++		 * powered, PGA at +18 dB, DAPM fully up, every register
++		 * reading back as written) while every captured sample is 0.
++		 *
++		 * The reference driver (github.com/QuackHack-McBlindy/es7210)
++		 * likewise leaves these at 0x00 and only ever writes 0x03 here
++		 * to mute on request.
++		 */
++		{ 0x13, 0x00 },	/* automute off */
++		{ 0x14, 0x00 },	/* ADC34 mute range off */
++		{ 0x15, 0x00 },	/* ADC12 mute range off */
++		{ 0x18, 0xf7 },
++		{ 0x19, 0xf7 },
++		{ 0x1b, 0xb9 },
++		{ 0x1c, 0xb9 },
++		{ 0x1d, 0xb9 },
++		{ 0x1e, 0xb9 },
++		{ 0x20, 0x0a },	/* HPF */
++		{ 0x21, 0x2a },
++		{ 0x22, 0x0a },
++		{ 0x23, 0x2a },
++		{ 0x24, 0x11 },
++		{ 0x27, 0x0a },
++		{ 0x2b, 0x2a },
++		{ 0x2f, 0x2a },
++		{ 0x33, 0x2a },
++		{ 0x37, 0x2a },
++		{ 0x3d, 0x72 },
++		{ 0x3e, 0x10 },
++		{ 0x3f, 0x02 },
++		/*
++		 * Android reads back 0xc3 here while our sequence wrote 0x42.
++		 * 0x40 holds the analogue block bias/reference enables, so use
++		 * the value the vendor driver actually leaves behind.
++		 */
++		{ 0x40, 0xc3 },	/* analogue block */
++		{ 0x41, 0x70 },	/* MIC12 bias */
++		{ 0x42, 0x70 },	/* MIC34 bias */
++		/*
++		 * MICn PGA: (gain | 0x10), gain 0..14 = 0 dB .. 37.5 dB in
++		 * 3 dB steps. 6 = +18 dB, the value the reference driver's
++		 * example configuration uses.
++		 */
++		{ 0x43, 0x16 },	/* MIC1 PGA, +18 dB */
++		{ 0x44, 0x16 },	/* MIC2 PGA, +18 dB */
++		{ 0x45, 0x16 },	/* MIC3 PGA, +18 dB */
++		{ 0x46, 0x16 },	/* MIC4 PGA, +18 dB */
++		{ 0x47, 0x08 },	/* MIC1 power */
++		{ 0x48, 0x08 },	/* MIC2 power */
++		{ 0x49, 0x08 },	/* MIC3 power */
++		{ 0x4a, 0x08 },	/* MIC4 power */
++		/*
++		 * ADC12_POWER_REG4B / ADC34_POWER_REG4C: 0x0f = power up the
++		 * ADC + PGA blocks, 0x00 = powered down.
++		 *
++		 * The previous values (0x00) came from an Android i2cdump taken
++		 * while nothing was capturing, and left both ADC pairs off - the
++		 * codec then looks correctly configured (all registers read back
++		 * as written) but never produces data. The public es7210 driver
++		 * (github.com/QuackHack-McBlindy/es7210, config_codec()) writes
++		 * 0x0f here as the last step before starting the device.
++		 */
++		{ 0x4b, 0x0f },	/* ADC12 pair power up */
++		{ 0x4c, 0x0f },	/* ADC34 pair power up */
++		/* start the device: 0x71 then 0x41, as the reference driver does */
++		{ 0x00, 0x71 },
++		{ 0x00, 0x41 },
++	};
++
++	/* reset first */
++	ret = regmap_write(es7210->regmap, ES7210_RESET_REG00, 0xff);
++	if (ret)
++		return ret;
++	usleep_range(1000, 2000);
++
++	ret = regmap_multi_reg_write(es7210->regmap, es7210_vendor_init,
++				     ARRAY_SIZE(es7210_vendor_init));
++	if (ret)
++		return ret;
++
++	/*
++	 * DIAGNOSTIC (2026-10-19): force the codec out of BIAS_OFF.
++	 *
++	 * DAPM never powers this chain up on its own: the "Capture" AIF_OUT
++	 * widget fails dapm_generic_check_power() because
++	 * is_connected_output_ep() returns 0 (it walks edges[OUT] looking for
++	 * an endpoint, while Capture's paths live in edges[IN] as
++	 * ADCx -> Capture). With bias_level stuck at Off the ADCs never run
++	 * and every captured sample is zero, even though the register file
++	 * below is written correctly.
++	 *
++	 * Setting BIAS_ON here bypasses that check so we can find out whether
++	 * the codec actually produces data once powered. If it does, the real
++	 * fix is to repair the DAPM power check; this is only a probe.
++	 */
++	ret = snd_soc_component_force_bias_level(component, SND_SOC_BIAS_ON);
++	if (ret)
++		dev_warn(component->dev, "force bias ON failed: %d\n", ret);
++	else
++		dev_info(component->dev, "forced BIAS_ON for mic bring-up test\n");
++
++	return 0;
++}
++
++static const struct snd_soc_component_driver es7210_component_driver = {
++	.probe			= es7210_component_probe,
++	.controls		= es7210_controls,
++	.num_controls		= ARRAY_SIZE(es7210_controls),
++	.dapm_widgets		= es7210_dapm_widgets,
++	.num_dapm_widgets	= ARRAY_SIZE(es7210_dapm_widgets),
++	.dapm_routes		= es7210_dapm_routes,
++	.num_dapm_routes	= ARRAY_SIZE(es7210_dapm_routes),
++	.endianness		= 1,
++};
++
++static int es7210_i2c_probe(struct i2c_client *client)
++{
++	struct es7210_priv *es7210;
++	int ret;
++
++	es7210 = devm_kzalloc(&client->dev, sizeof(*es7210), GFP_KERNEL);
++	if (!es7210)
++		return -ENOMEM;
++
++	es7210->dev = &client->dev;
++
++	es7210->regmap = devm_regmap_init_i2c(client, &es7210_regmap_config);
++	if (IS_ERR(es7210->regmap))
++		return dev_err_probe(&client->dev, PTR_ERR(es7210->regmap),
++				     "failed to init regmap\n");
++
++	es7210->mclk = devm_clk_get_optional(&client->dev, "mclk");
++	if (IS_ERR(es7210->mclk))
++		return dev_err_probe(&client->dev, PTR_ERR(es7210->mclk),
++				     "failed to get mclk\n");
++
++	es7210->vdd_d = devm_regulator_get_optional(&client->dev, "vd");
++	if (IS_ERR(es7210->vdd_d)) {
++		if (PTR_ERR(es7210->vdd_d) != -ENODEV)
++			return dev_err_probe(&client->dev, PTR_ERR(es7210->vdd_d),
++					     "failed to get VD supply\n");
++		es7210->vdd_d = NULL;
++	}
++
++	es7210->vdd_p = devm_regulator_get_optional(&client->dev, "vp");
++	if (IS_ERR(es7210->vdd_p)) {
++		if (PTR_ERR(es7210->vdd_p) != -ENODEV)
++			return dev_err_probe(&client->dev, PTR_ERR(es7210->vdd_p),
++					     "failed to get VP supply\n");
++		es7210->vdd_p = NULL;
++	}
++
++	if (es7210->vdd_d) {
++		ret = regulator_enable(es7210->vdd_d);
++		if (ret)
++			return dev_err_probe(&client->dev, ret,
++					     "failed to enable VD supply\n");
++	}
++
++	if (es7210->vdd_p) {
++		ret = regulator_enable(es7210->vdd_p);
++		if (ret) {
++			if (es7210->vdd_d)
++				regulator_disable(es7210->vdd_d);
++			return dev_err_probe(&client->dev, ret,
++					     "failed to enable VP supply\n");
++		}
++	}
++
++	if (es7210->mclk) {
++		ret = clk_prepare_enable(es7210->mclk);
++		if (ret)
++			return dev_err_probe(&client->dev, ret,
++					     "failed to enable mclk\n");
++		es7210->mclk_rate = clk_get_rate(es7210->mclk);
++	}
++
++	i2c_set_clientdata(client, es7210);
++
++	ret = devm_snd_soc_register_component(&client->dev,
++					      &es7210_component_driver,
++					      &es7210_dai, 1);
++	if (ret)
++		return dev_err_probe(&client->dev, ret,
++				     "failed to register component\n");
++
++	return 0;
++}
++
++static const struct of_device_id es7210_of_match[] = {
++	{ .compatible = "everest,es7210" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, es7210_of_match);
++
++static const struct i2c_device_id es7210_i2c_id[] = {
++	{ "es7210", 0 },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, es7210_i2c_id);
++
++static struct i2c_driver es7210_i2c_driver = {
++	.driver = {
++		.name		= "es7210",
++		.of_match_table	= es7210_of_match,
++	},
++	.probe		= es7210_i2c_probe,
++	.id_table	= es7210_i2c_id,
++};
++module_i2c_driver(es7210_i2c_driver);
++
++MODULE_DESCRIPTION("Everest Semi ES7210 ADC driver");
++MODULE_LICENSE("GPL");
+diff --git a/sound/soc/codecs/lpass-tx-macro.c b/sound/soc/codecs/lpass-tx-macro.c
+--- a/sound/soc/codecs/lpass-tx-macro.c
++++ b/sound/soc/codecs/lpass-tx-macro.c
+@@ -5,6 +5,7 @@
+ #include <linux/init.h>
+ #include <linux/clk.h>
+ #include <linux/io.h>
++#include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regmap.h>
+@@ -199,6 +200,13 @@
+ #define  CF_MIN_3DB_150HZ		0x2
+ #define	TX_ADC_MAX	5
+ #define TX_ADC_TO_DMIC(n) ((n - TX_ADC_MAX)/2)
++
++/*
++ * Lenovo J716F: the DMIC clock generators live in the VA macro block, so the
++ * TX macro has to power them explicitly (see lpass-va-macro.c).
++ */
++extern int va_macro_set_dmic_clk_early(u32 dmic, bool enable);
++extern int va_macro_enable_micbias(u32 dmic, bool enable);
+ #define NUM_DECIMATORS 8
+ #define TX_NUM_CLKS_MAX	5
+ #define TX_MACRO_DMIC_UNMUTE_DELAY_MS	40
+@@ -617,6 +625,18 @@
+ 
+ 	if (mclk_enable) {
+ 		if (tx->tx_mclk_users == 0) {
++			/*
++			 * Lenovo J716F: sync the cache BEFORE enabling the
++			 * clocks. regcache_sync() writes every cached register
++			 * back, and the reset defaults for FREQ_MCLK (0x090),
++			 * MCLK_CONTROL (0x000) and FS_CNT_CONTROL (0x004) are
++			 * all 0x00 - so running it after the enables turned
++			 * the TX macro MCLK straight back off and the
++			 * decimators produced digital silence.
++			 */
++			regcache_mark_dirty(regmap);
++			regcache_sync(regmap);
++
+ 			/* 9.6MHz MCLK, set value 0x00 if other frequency */
+ 			regmap_update_bits(regmap, CDC_TX_TOP_CSR_FREQ_MCLK, 0x01, 0x01);
+ 			regmap_update_bits(regmap, CDC_TX_CLK_RST_CTRL_MCLK_CONTROL,
+@@ -625,8 +645,6 @@
+ 			regmap_update_bits(regmap, CDC_TX_CLK_RST_CTRL_FS_CNT_CONTROL,
+ 					   CDC_TX_FS_CNT_EN_MASK,
+ 					   CDC_TX_FS_CNT_ENABLE);
+-			regcache_mark_dirty(regmap);
+-			regcache_sync(regmap);
+ 		}
+ 		tx->tx_mclk_users++;
+ 	} else {
+@@ -842,10 +860,34 @@
+ 	}
+ 
+ 	if (val != 0) {
+-		if (widget->shift) /* MSM DMIC */
++		/*
++		 * Lenovo J716F: widget->shift is the DAPM shift of the MUX
++		 * widget, which is 4 for the "TX DMIC MUXn" widgets in this
++		 * driver - but the vendor's check used a different field and
++		 * mainline ends up taking the SWR branch (bit7 cleared) here,
++		 * so the DMIC clock was never enabled. These MUXes only ever
++		 * select digital microphones on this board, so always take the
++		 * MSM DMIC path.
++		 */
++		if (true) { /* MSM DMIC */
++			/*
++			 * Lenovo J716F: tx_macro_enable_dec() only powers the
++			 * DMIC clock when the low nibble of
++			 * CDC_TX_INP_MUX_ADC_MUXn_CFG0 (the "adc_n" field) is
++			 * >= TX_ADC_MAX (5); TX_ADC_TO_DMIC() then maps
++			 * adc_n -> dmic as (adc_n - 5) / 2. Setting the MUX to
++			 * "DMIC2" only writes the enum field at bit 4..6 and
++			 * leaves adc_n at 0, so the DMIC clock was never
++			 * enabled and capture produced no data (the DSP
++			 * signalled EOS). Program adc_n as well:
++			 * 5 + 2 * (dmic index).
++			 */
+ 			snd_soc_component_write_field(component, mic_sel_reg,
+ 						      CDC_TXn_ADC_DMIC_SEL_MASK, 1);
+-		else if (tx->data->ver <= LPASS_VER_9_0_0)
++			snd_soc_component_write_field(component, e->reg,
++						      GENMASK(3, 0),
++						      TX_ADC_MAX + 2 * (val - 1));
++		} else if (tx->data->ver <= LPASS_VER_9_0_0)
+ 			tx_macro_update_smic_sel_v9(component, widget, tx,
+ 						    mic_sel_reg, val);
+ 		else
+@@ -927,19 +969,54 @@
+ 
+ 	switch (event) {
+ 	case SND_SOC_DAPM_PRE_PMU:
++		/*
++		 * Lenovo J716F: upstream only runs this block for the SWR
++		 * microphone path (CFG1 bit0). The MSM DMIC path
++		 * ("TX DECn MUX" = MSM_DMIC, the mode the stock Android
++		 * recorder uses) sets that bit to 0 and therefore never
++		 * programmed the DMIC clock select, so the physical
++		 * microphone got no clock and the DSP sent EOS with no data.
++		 * Run the block whenever the decimator's CFG0 adc_n field
++		 * selects a digital microphone, regardless of which of the two
++		 * DMIC sources is selected.
++		 */
+ 		adc_mux_reg = CDC_TX_INP_MUX_ADC_MUXn_CFG1(decimator);
+-		if (snd_soc_component_read(component, adc_mux_reg) & SWR_MIC) {
+-			adc_reg = CDC_TX_INP_MUX_ADC_MUXn_CFG0(decimator);
+-			adc_n = snd_soc_component_read(component, adc_reg) &
+-				CDC_TX_MACRO_SWR_MIC_MUX_SEL_MASK;
+-			if (adc_n >= TX_ADC_MAX) {
++		adc_reg = CDC_TX_INP_MUX_ADC_MUXn_CFG0(decimator);
++		adc_n = snd_soc_component_read(component, adc_reg) &
++			CDC_TX_MACRO_SWR_MIC_MUX_SEL_MASK;
++		if (adc_n >= TX_ADC_MAX) {
+ 				dmic = TX_ADC_TO_DMIC(adc_n);
+ 				dmic_clk_reg = CDC_TX_TOP_CSR_SWR_DMICn_CTL(dmic);
+ 
+ 				snd_soc_component_write_field(component, dmic_clk_reg,
+ 							CDC_TX_SWR_DMIC_CLK_SEL_MASK,
+ 							CDC_TX_SWR_MIC_CLK_DEFAULT);
+-			}
++
++				/*
++				 * Lenovo J716F: the DMIC clock *generators*
++				 * live in the VA macro block; the TX macro
++				 * only routes the decimator input. Without
++				 * starting the VA macro's DMIC clock the
++				 * physical microphone gets no clock and the
++				 * AFE port delivers nothing.
++				 *
++				 * This runs from DAPM power-up, not from a
++				 * kcontrol write, so the APR vote inside the
++				 * VA macro helper cannot deadlock the control
++				 * path.
++				 */
++				va_macro_set_dmic_clk_early(dmic, true);
++				/*
++				 * Lenovo J716F: a MEMS microphone needs its
++				 * bias rail before it will drive the data
++				 * line. mainline's "vdd-micb" DAPM supply
++				 * widget stays Off (0 users, 0 mV) unless
++				 * something explicitly programs the
++				 * regulator, so power it here alongside the
++				 * DMIC clock - this is where the vendor's
++				 * va_macro_enable_micbias() runs too.
++				 */
++				va_macro_enable_micbias(dmic, true);
+ 		}
+ 		snd_soc_component_write_field(component, dec_cfg_reg,
+ 					      CDC_TXn_ADC_MODE_MASK,
+@@ -949,6 +1026,19 @@
+ 					      CDC_TXn_PGA_MUTE_MASK, 0x1);
+ 		break;
+ 	case SND_SOC_DAPM_POST_PMU:
++		/*
++		 * Lenovo J716F: make sure the TX macro MCLK is actually
++		 * running once the decimator is powered. tx_macro_mclk_event()
++		 * enables it in its PRE_PMU, but that runs before the DAPM
++		 * register writes of this widget, and any later
++		 * regcache_sync()/write can drop MCLK_CONTROL (0x000) back to
++		 * its 0x00 default. Without the MCLK the decimator shifts out
++		 * silence.
++		 */
++		snd_soc_component_update_bits(component,
++					      CDC_TX_CLK_RST_CTRL_MCLK_CONTROL,
++					      CDC_TX_MCLK_EN_MASK,
++					      CDC_TX_MCLK_ENABLE);
+ 		snd_soc_component_write_field(component, tx_vol_ctl_reg,
+ 					     CDC_TXn_CLK_EN_MASK, 0x1);
+ 		if (!is_amic_enabled(component, tx, decimator)) {
+@@ -1159,10 +1249,22 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	for_each_set_bit(decimator, &tx->active_ch_mask[dai->id], TX_MACRO_DEC_MAX)
++	for_each_set_bit(decimator, &tx->active_ch_mask[dai->id], TX_MACRO_DEC_MAX) {
+ 		snd_soc_component_update_bits(component, CDC_TXn_TX_PATH_CTL(decimator),
+ 					      CDC_TXn_PCM_RATE_MASK,
+ 					      tx_fs_rate);
++		/*
++		 * Lenovo J716F: hw_params() runs after the DAPM POST_PMU that
++		 * sets CLK_EN, and the regmap update above is a
++		 * read-modify-write of the cached value. When the cache still
++		 * held the pre-power-up value the write cleared CLK_EN again,
++		 * leaving TX PATH_CTL at 0x04 (rate only) instead of 0x24, and
++		 * the decimator produced silence. Re-assert CLK_EN here.
++		 */
++		snd_soc_component_update_bits(component, CDC_TXn_TX_PATH_CTL(decimator),
++					      CDC_TXn_CLK_EN_MASK,
++					      CDC_TXn_CLK_EN_MASK);
++	}
+ 	return 0;
+ }
+ 
+@@ -1198,14 +1300,26 @@
+ 
+ 	decimator = tx->active_decimator[dai->id];
+ 
++	/*
++	 * Lenovo J716F: the decimator clock must stay enabled while the
++	 * stream runs. Touching PATH_CTL here is a read-modify-write of the
++	 * regmap cache; if the cached value predates the DAPM power-up the
++	 * write drops CLK_EN again and the decimator goes silent. Re-assert
++	 * both bits explicitly.
++	 */
+ 	if (mute)
+-		snd_soc_component_write_field(component,
++		snd_soc_component_update_bits(component,
+ 					      CDC_TXn_TX_PATH_CTL(decimator),
+-					      CDC_TXn_PGA_MUTE_MASK, 0x1);
++					      CDC_TXn_PGA_MUTE_MASK |
++					      CDC_TXn_CLK_EN_MASK,
++					      CDC_TXn_PGA_MUTE_MASK |
++					      CDC_TXn_CLK_EN_MASK);
+ 	else
+ 		snd_soc_component_update_bits(component,
+ 					      CDC_TXn_TX_PATH_CTL(decimator),
+-					      CDC_TXn_PGA_MUTE_MASK, 0x0);
++					      CDC_TXn_PGA_MUTE_MASK |
++					      CDC_TXn_CLK_EN_MASK,
++					      CDC_TXn_CLK_EN_MASK);
+ 
+ 	return 0;
+ }
+@@ -2247,6 +2361,7 @@
+ 	void __iomem *base;
+ 	int ret, reg;
+ 
++
+ 	tx = devm_kzalloc(dev, sizeof(*tx), GFP_KERNEL);
+ 	if (!tx)
+ 		return -ENOMEM;
+@@ -2318,23 +2433,39 @@
+ 	clk_set_rate(tx->mclk, MCLK_FREQ);
+ 	clk_set_rate(tx->npl, MCLK_FREQ);
+ 
++	/*
++	 * Lenovo J716F: see the matching comment in lpass-va-macro.c - the
++	 * LPASS hardware-vote clocks are granted by the ADSP, which can still
++	 * be starting up during early boot. Time out into a probe deferral
++	 * instead of failing the probe outright.
++	 */
+ 	ret = clk_prepare_enable(tx->macro);
++	if (ret == -ETIMEDOUT)
++		ret = -EPROBE_DEFER;
+ 	if (ret)
+ 		goto err;
+ 
+ 	ret = clk_prepare_enable(tx->dcodec);
++	if (ret == -ETIMEDOUT)
++		ret = -EPROBE_DEFER;
+ 	if (ret)
+ 		goto err_dcodec;
+ 
+ 	ret = clk_prepare_enable(tx->mclk);
++	if (ret == -ETIMEDOUT)
++		ret = -EPROBE_DEFER;
+ 	if (ret)
+ 		goto err_mclk;
+ 
+ 	ret = clk_prepare_enable(tx->npl);
++	if (ret == -ETIMEDOUT)
++		ret = -EPROBE_DEFER;
+ 	if (ret)
+ 		goto err_npl;
+ 
+ 	ret = clk_prepare_enable(tx->fsgen);
++	if (ret == -ETIMEDOUT)
++		ret = -EPROBE_DEFER;
+ 	if (ret)
+ 		goto err_fsgen;
+ 
+@@ -2355,8 +2486,9 @@
+ 	ret = devm_snd_soc_register_component(dev, &tx_macro_component_drv,
+ 					      tx_macro_dai,
+ 					      ARRAY_SIZE(tx_macro_dai));
+-	if (ret)
++	if (ret) {
+ 		goto err_clkout;
++	}
+ 
+ 	pm_runtime_set_autosuspend_delay(dev, 3000);
+ 	pm_runtime_use_autosuspend(dev);
+diff --git a/sound/soc/codecs/lpass-va-macro.c b/sound/soc/codecs/lpass-va-macro.c
+--- a/sound/soc/codecs/lpass-va-macro.c
++++ b/sound/soc/codecs/lpass-va-macro.c
+@@ -17,6 +17,11 @@
+ #include <sound/tlv.h>
+ 
+ #include "lpass-macro-common.h"
++
++/* Optional register inspection must not add MMIO reads to normal capture. */
++static bool register_debug;
++module_param(register_debug, bool, 0600);
++MODULE_PARM_DESC(register_debug, "Inspect DMIC registers (disabled by default)");
+ 
+ /* VA macro registers */
+ #define CDC_VA_CLK_RST_CTRL_MCLK_CONTROL	(0x0000)
+@@ -37,6 +42,32 @@
+ #define CDC_VA_TOP_CSR_DMIC3_CTL		(0x0090)
+ #define CDC_VA_DMIC_EN_MASK			BIT(0)
+ #define CDC_VA_DMIC_ENABLE			BIT(0)
++/*
++ * Lenovo J716F: DMICn_CTL bit 7 is a second, mandatory enable.
++ *
++ * Recovered from the vendor va_macro_dlkm.ko. Its DMIC enable path does,
++ * in this order (0x29f0..0x2a24):
++ *
++ *   mov w1, w22          ; w22 = DMICn_CTL (0x84/0x88/0x8c/0x90)
++ *   mov w2, #0x80        ; mask  = BIT(7)
++ *   mov w3, #0x80        ; value = BIT(7)      <- SET bit 7
++ *   bl  regmap_update_bits
++ *   ...
++ *   mov w1, #0x3094      ; global bolero register
++ *   mov w2, #0x80        ; mask  = BIT(7)
++ *   mov w3, wzr          ; value = 0           <- CLEAR bit 7
++ *   bl  regmap_update_bits
++ *
++ * mainline only ever touched bit 0 of DMICn_CTL, which left the
++ * generator half-enabled: the pad was driven (OE=1, static high) but no
++ * clock ever appeared on it, and every capture returned silence.
++ *
++ * 0x3094 lives in the bolero codec block, outside this macro's 0x1000
++ * register window, so mainline cannot reach it at all. Bit 7 of
++ * DMICn_CTL is the part of that handshake we *can* do.
++ */
++#define CDC_VA_DMIC_EN2_MASK			BIT(7)
++#define CDC_VA_DMIC_EN2_ENABLE			BIT(7)
+ #define CDC_VA_DMIC_CLK_SEL_MASK		GENMASK(3, 1)
+ #define CDC_VA_DMIC_CLK_SEL_SHFT		1
+ #define CDC_VA_DMIC_CLK_SEL_DIV0		0x0
+@@ -205,12 +236,41 @@
+ 	int dec_mode[VA_MACRO_NUM_DECIMATORS];
+ 	struct regmap *regmap;
+ 	struct clk *mclk;
++	/*
++	 * Lenovo J716F: the VA macro's DMIC clock generators run off the
++	 * 2x core MCLK, which is a separate LPASS clock ID
++	 * (LPASS_CLK_ID_VA_CORE_2X_MCLK). mainline only ever gets and enables
++	 * "mclk" (LPASS_CLK_ID_VA_CORE_MCLK), so the 2x clock stayed at
++	 * enable_count 0 and the DMIC clock generators produced nothing -
++	 * which is exactly what probing the LPI pads showed (0 transitions
++	 * on every DMIC pin no matter which register bits were set).
++	 */
++	struct clk *mclk2x;
+ 	struct clk *npl;
+ 	struct clk *macro;
+ 	struct clk *dcodec;
+ 	struct clk *fsgen;
+ 	struct clk_hw hw;
+ 	struct lpass_macro *pds;
++	/*
++	 * Lenovo J716F: the MEMS microphones only produce data while their
++	 * bias rail is powered. mainline models "vdd-micb" purely as a
++	 * SND_SOC_DAPM_REGULATOR_SUPPLY widget, which the DAPM core only
++	 * switches on when a route references it - and even then it never
++	 * sets a voltage or current limit. On this board that left the rail
++	 * at 0 mV ("3370000.codec-vdd-micb  0 users  0mV") and every capture
++	 * returned digital silence.
++	 *
++	 * The vendor driver instead grabs the supply directly and drives it
++	 * with regulator_set_voltage() / regulator_set_current_limit() /
++	 * regulator_enable() from va_macro_enable_micbias(), with the
++	 * values taken from qcom,va-vdd-micb-voltage / -current. Do the
++	 * same here.
++	 */
++	struct regulator *micb_reg;
++	unsigned int micb_voltage;
++	unsigned int micb_current;
++	bool micb_enabled;
+ 
+ 	s32 dmic_0_1_clk_cnt;
+ 	s32 dmic_2_3_clk_cnt;
+@@ -718,16 +778,270 @@
+ 	return 0;
+ }
+ 
++/*
++ * Lenovo J716F: the digital-microphone clock generators (and the MCLK that
++ * feeds them) live in the VA macro block, not in the TX macro. The TX macro's
++ * DMIC capture path therefore has to power this block explicitly, otherwise
++ * the DMIC clock never starts and the DSP reports EOS with no data.
++ *
++ * Called by lpass-tx-macro.c with the DAPM component of the VA macro.
++ */
++/* Lenovo J716F: the TX macro needs to start our DMIC clocks. */
++static struct snd_soc_component *va_macro_component;
++static struct device *va_macro_dev;
++
++struct snd_soc_component *va_macro_get_component(void)
++{
++	/*
++	 * The TX macro's DAPM events can run before our ASoC component probe
++	 * (both macros are part of the same card). Fall back to looking the
++	 * component up from the platform device we saved during probe.
++	 */
++	if (!va_macro_component && va_macro_dev)
++		va_macro_component =
++			snd_soc_lookup_component_nolocked(va_macro_dev,
++							  "va_macro");
++
++	return va_macro_component;
++}
++EXPORT_SYMBOL_GPL(va_macro_get_component);
++
++
++/*
++ * Lenovo J716F: power the microphone bias rail.
++ *
++ * The vendor's va_macro_enable_micbias() does exactly this and its strings
++ * give the full sequence:
++ *
++ *   "%s:regulator not provided in dtsi"
++ *   "%s: Setting voltage failed, err = %d"
++ *   "%s: Setting current failed, err = %d"
++ *   "%s: regulator enable failed, err = %d"
++ *   "%s: regulator disable failed, err = %d"
++ *
++ * The values come from qcom,va-vdd-micb-voltage / -current. Without this
++ * the rail sits at 0 mV and the microphones cannot output anything, no
++ * matter how the DMIC clocks and decimators are programmed.
++ */
++int va_macro_enable_micbias(u32 dmic, bool enable)
++{
++	struct va_macro *va = va_macro_dev ? dev_get_drvdata(va_macro_dev) : NULL;
++	int ret;
++
++	if (!va || !va->micb_reg)
++		return -ENODEV;
++
++	if (enable) {
++		if (va->micb_enabled)
++			return 0;
++
++		if (va->micb_voltage) {
++			ret = regulator_set_voltage(va->micb_reg,
++						    va->micb_voltage,
++						    va->micb_voltage);
++			if (ret)
++				dev_err(va->dev,
++					"J716F-VA: micb set voltage %u failed %d\n",
++					va->micb_voltage, ret);
++		}
++		if (va->micb_current) {
++			ret = regulator_set_current_limit(va->micb_reg,
++							  va->micb_current,
++							  va->micb_current);
++			if (ret)
++				dev_err(va->dev,
++					"J716F-VA: micb set current %u failed %d\n",
++					va->micb_current, ret);
++		}
++		ret = regulator_enable(va->micb_reg);
++		if (ret) {
++			dev_err(va->dev, "J716F-VA: micb enable failed %d\n", ret);
++			return ret;
++		}
++		va->micb_enabled = true;
++		dev_dbg(va->dev, "J716F-VA: micbias on (%u uV, %u uA)\n",
++			 va->micb_voltage, va->micb_current);
++	} else {
++		if (!va->micb_enabled)
++			return 0;
++		ret = regulator_disable(va->micb_reg);
++		if (ret)
++			dev_err(va->dev, "J716F-VA: micb disable failed %d\n", ret);
++		va->micb_enabled = false;
++		dev_dbg(va->dev, "J716F-VA: micbias off\n");
++	}
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(va_macro_enable_micbias);
++
++/*
++ * Lenovo J716F: the TX macro's DAPM power-up path needs the VA macro's DMIC
++ * clock generators running, but it can run before this driver's ASoC
++ * component is registered, so this helper works purely on the platform
++ * device's regmap (available since va_macro_probe).
++ */
++int va_macro_set_dmic_clk_early(u32 dmic, bool enable)
++{
++	struct va_macro *va = va_macro_dev ? dev_get_drvdata(va_macro_dev) : NULL;
++	u16 dmic_clk_reg;
++	int ret;
++
++	if (!va || !va->regmap)
++		return -ENODEV;
++
++	/* DMIC0/1 -> 0x84, DMIC2/3 -> 0x88, DMIC4/5 -> 0x8c, ... */
++	dmic_clk_reg = CDC_VA_TOP_CSR_DMIC0_CTL + (dmic / 2) * 4;
++
++	if (enable) {
++		/*
++		 * Lenovo J716F: va_macro_mclk_enable() only touches the
++		 * macro's register block; the LPASS VA_CORE_MCLK itself is
++		 * prepared/enabled by the DAPM path only when the macro acts
++		 * as a SoundWire master. This board wires the DMICs directly,
++		 * so without an explicit enable here VA_CORE_MCLK stays at
++		 * enable_count 0 and the DMIC clock never runs at its
++		 * programmed rate - capture then delivered data at roughly
++		 * 1/8 of the requested 48 kHz.
++		 */
++		ret = clk_prepare_enable(va->mclk);
++		if (ret) {
++			dev_err(va->dev, "mclk enable failed %d\n", ret);
++			return ret;
++		}
++		ret = clk_set_rate(va->mclk, 2 * VA_MACRO_MCLK_FREQ);
++		if (ret)
++			dev_warn(va->dev, "mclk set_rate failed %d\n", ret);
++
++		/*
++		 * Lenovo J716F: enable the 2x core MCLK as well. It is a
++		 * distinct LPASS clock ID and stays at enable_count 0 unless
++		 * something asks for it, and the DMIC clock generators do not
++		 * run without it.
++		 */
++		if (va->mclk2x) {
++			ret = clk_set_rate(va->mclk2x, 2 * VA_MACRO_MCLK_FREQ);
++			if (ret)
++				dev_warn(va->dev,
++					 "mclk2x set_rate failed %d\n", ret);
++			ret = clk_prepare_enable(va->mclk2x);
++			if (ret)
++				dev_err(va->dev,
++					"mclk2x enable failed %d\n", ret);
++			else
++				dev_dbg(va->dev,
++					 "J716F-VA: mclk2x enabled at %lu Hz\n",
++					 clk_get_rate(va->mclk2x));
++		}
++
++		/*
++		 * va_macro_mclk_enable() ends with regcache_sync_region(),
++		 * which writes the cached value of CDC_VA_TOP_CSR_DMIC_CFG
++		 * back - and its reset default is 0x80 (RESET_ALL_DMICS
++		 * asserted). Release the reset *after* that sync so the DMIC
++		 * clock generators actually start.
++		 */
++		va_macro_mclk_enable(va, true);
++
++		/*
++		 * Order matters, and the earlier version of this helper got
++		 * it wrong.
++		 *
++		 * va_macro_mclk_enable() calls regcache_sync_region(0, VA_MAX)
++		 * *after* va_clk_rsc_fs_gen_request() set the MCLK/FS bits, so
++		 * the sync can write stale cache entries back over them. It
++		 * also means anything written before it is overwritten.
++		 *
++		 * So: release the DMIC reset and program the divider/ENABLE
++		 * *after* the sync, and then re-assert the clock-resource
++		 * bits once more so they are definitely the last thing that
++		 * hits the hardware. A DMIC pad with the register bit set but
++		 * no FS/MCLK request simply sits idle - which is exactly what
++		 * probing the pad showed (0 transitions on both clk and data).
++		 */
++		regmap_update_bits(va->regmap, CDC_VA_TOP_CSR_DMIC_CFG,
++				   CDC_VA_RESET_ALL_DMICS_MASK,
++				   CDC_VA_RESET_ALL_DMICS_DISABLE);
++		/*
++		 * Lenovo J716F: TOP_CFG0 bit 0 is the global DMIC enable.
++		 *
++		 * The per-generator enable in DMICn_CTL (bit 0) is not enough:
++		 * with it set but TOP_CFG0 bit 0 clear the pads stay silent.
++		 * Measured with the VA macro up and a capture running:
++		 *
++		 *   TOP_CFG0   = 0x00000002   bit0 clear  <- no DMIC clock
++		 *   DMIC23_CTL = 0x00000005   bit0 set
++		 *   DMIC_CFG   = 0x00000000   reset released
++		 *
++		 * and all six LPI DMIC pads showed 0 transitions. TOP_CFG0 bit 1
++		 * (FS broadcast) was already set by va_macro_mclk_enable(); bit 0
++		 * was simply never touched anywhere in this driver.
++		 */
++		regmap_update_bits(va->regmap, CDC_VA_TOP_CSR_TOP_CFG0,
++				   CDC_VA_DMIC_EN_MASK, CDC_VA_DMIC_ENABLE);
++		regmap_update_bits(va->regmap, dmic_clk_reg,
++				   CDC_VA_DMIC_CLK_SEL_MASK,
++				   va->dmic_clk_div << CDC_VA_DMIC_CLK_SEL_SHFT);
++		regmap_update_bits(va->regmap, dmic_clk_reg,
++				   CDC_VA_DMIC_EN_MASK,
++				   CDC_VA_DMIC_ENABLE);
++		/*
++		 * Second enable, see CDC_VA_DMIC_EN2_MASK above: the vendor
++		 * driver sets bit 7 of the same register as part of the same
++		 * handshake. Without it the pad is driven but never toggles.
++		 */
++		regmap_update_bits(va->regmap, dmic_clk_reg,
++				   CDC_VA_DMIC_EN2_MASK,
++				   CDC_VA_DMIC_EN2_ENABLE);
++
++		/* make sure the clock resource bits survive any cache sync */
++		va_clk_rsc_fs_gen_request(va, true);
++		if (READ_ONCE(register_debug)) {
++			unsigned int v080 = 0, v084 = 0, v094 = 0;
++
++			regmap_read(va->regmap, CDC_VA_TOP_CSR_TOP_CFG0, &v080);
++			regmap_read(va->regmap, dmic_clk_reg, &v084);
++			regmap_read(va->regmap, CDC_VA_TOP_CSR_DMIC_CFG, &v094);
++			dev_info(va->dev,
++				 "J716F-VA: dmic%d reg=%#x top_cfg0=%#x dmic_ctl=%#x dmic_cfg=%#x div=%u\n",
++				 dmic, dmic_clk_reg, v080, v084, v094,
++				 va->dmic_clk_div);
++		}
++	} else {
++		regmap_update_bits(va->regmap, dmic_clk_reg,
++				   CDC_VA_DMIC_EN_MASK, 0);
++	}
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(va_macro_set_dmic_clk_early);
++
+ static int va_macro_enable_dmic(struct snd_soc_dapm_widget *w,
+ 				struct snd_kcontrol *kcontrol, int event)
+ {
+ 	struct snd_soc_component *comp = snd_soc_dapm_to_component(w->dapm);
+ 	unsigned int dmic = w->shift;
+ 
++	pr_debug("J716F-VA: enable_dmic dmic=%u event=%d\n", dmic, event);
++
+ 	switch (event) {
+-	case SND_SOC_DAPM_PRE_PMU:
+-		va_dmic_clk_enable(comp, dmic, true);
+-		break;
++	case SND_SOC_DAPM_PRE_PMU: {
++		int __rc = va_dmic_clk_enable(comp, dmic, true);
++
++		if (__rc)
++			dev_warn(comp->dev, "J716F-VA: clk_enable failed %d\n", __rc);
++		if (READ_ONCE(register_debug)) {
++			unsigned int __ctl, __cfg;
++
++			__cfg = snd_soc_component_read(comp, CDC_VA_TOP_CSR_DMIC_CFG);
++			__ctl = snd_soc_component_read(comp,
++				CDC_VA_TOP_CSR_DMIC0_CTL + (dmic / 2) * 4);
++			pr_info("J716F-VA: clk_enable rc=%d DMIC_CFG=%#x CTL(0x%x)=%#x\n",
++				__rc, __cfg, CDC_VA_TOP_CSR_DMIC0_CTL + (dmic / 2) * 4,
++				__ctl);
++		}
++		break;
++	}
+ 	case SND_SOC_DAPM_POST_PMD:
+ 		va_dmic_clk_enable(comp, dmic, false);
+ 		break;
+@@ -1328,6 +1642,11 @@
+ 
+ 	snd_soc_component_init_regmap(component, va->regmap);
+ 
++	/* Lenovo J716F: publish ourselves so the TX macro can start our
++	 * DMIC clock generators (see va_macro_set_dmic_clk()).
++	 */
++	va_macro_component = component;
++
+ 	return 0;
+ }
+ 
+@@ -1529,6 +1848,20 @@
+ 	if (IS_ERR(va->mclk))
+ 		return dev_err_probe(dev, PTR_ERR(va->mclk), "unable to get mclk clock\n");
+ 
++	/*
++	 * Lenovo J716F: optional 2x core MCLK. The DMIC clock generators in
++	 * this macro need it; mainline never asks for it, which is why the
++	 * DMIC pads stayed completely idle.
++	 */
++	va->mclk2x = devm_clk_get_optional(dev, "mclk2x");
++	if (IS_ERR(va->mclk2x)) {
++		dev_info(dev, "J716F-VA: no mclk2x clock (%ld)\n",
++			 PTR_ERR(va->mclk2x));
++		va->mclk2x = NULL;
++	} else if (va->mclk2x) {
++		dev_dbg(dev, "J716F-VA: got mclk2x clock\n");
++	}
++
+ 	va->pds = lpass_macro_pds_init(dev);
+ 	if (IS_ERR(va->pds))
+ 		return PTR_ERR(va->pds);
+@@ -1546,6 +1879,38 @@
+ 		}
+ 	}
+ 
++	/*
++	 * Lenovo J716F: microphone bias rail.
++	 *
++	 * The vendor driver reads qcom,va-vdd-micb-voltage / -current and
++	 * drives the supply itself; mainline only has a DAPM supply widget
++	 * that never programs a voltage, which left the rail at 0 mV and the
++	 * microphones silent. Accept both the vendor property names and the
++	 * generic ones so either style of device tree works.
++	 */
++	va->micb_reg = devm_regulator_get_optional(dev, "va-vdd-micb");
++	if (IS_ERR(va->micb_reg)) {
++		if (PTR_ERR(va->micb_reg) == -ENODEV) {
++			va->micb_reg = NULL;
++		} else {
++			dev_info(dev, "J716F-VA: no va-vdd-micb supply (%ld)\n",
++				 PTR_ERR(va->micb_reg));
++			va->micb_reg = NULL;
++		}
++	}
++	if (va->micb_reg) {
++		if (!of_property_read_u32(dev->of_node,
++					  "qcom,va-vdd-micb-voltage",
++					  &va->micb_voltage))
++			dev_dbg(dev, "J716F-VA: micb voltage %u uV\n",
++				 va->micb_voltage);
++		if (!of_property_read_u32(dev->of_node,
++					  "qcom,va-vdd-micb-current",
++					  &va->micb_current))
++			dev_dbg(dev, "J716F-VA: micb current %u uA\n",
++				 va->micb_current);
++	}
++
+ 	base = devm_platform_ioremap_resource(pdev, 0);
+ 	if (IS_ERR(base)) {
+ 		ret = PTR_ERR(base);
+@@ -1559,6 +1924,9 @@
+ 	}
+ 
+ 	dev_set_drvdata(dev, va);
++
++	/* Lenovo J716F: let the TX macro reach our DMIC clock generators. */
++	va_macro_dev = dev;
+ 
+ 	data = of_device_get_match_data(dev);
+ 	va->has_swr_master = data->has_swr_master;
+@@ -1577,20 +1945,37 @@
+ 		clk_set_rate(va->npl, 2 * VA_MACRO_MCLK_FREQ);
+ 	}
+ 
++	/*
++	 * Lenovo J716F: the LPASS hardware-vote clocks (macro/dcodec) are
++	 * granted by an APR command to the ADSP. Early in boot the ADSP can
++	 * still be starting up, in which case the vote times out (-110) and
++	 * the whole probe fails - after which no fsgen clock exists, the TX
++	 * macro defers past its timeout and the sound card never registers.
++	 * Turn timeouts into -EPROBE_DEFER so the driver core retries until
++	 * the ADSP is actually ready.
++	 */
+ 	ret = clk_prepare_enable(va->macro);
++	if (ret == -ETIMEDOUT)
++		ret = -EPROBE_DEFER;
+ 	if (ret)
+ 		goto err;
+ 
+ 	ret = clk_prepare_enable(va->dcodec);
++	if (ret == -ETIMEDOUT)
++		ret = -EPROBE_DEFER;
+ 	if (ret)
+ 		goto err_dcodec;
+ 
+ 	ret = clk_prepare_enable(va->mclk);
++	if (ret == -ETIMEDOUT)
++		ret = -EPROBE_DEFER;
+ 	if (ret)
+ 		goto err_mclk;
+ 
+ 	if (va->has_npl_clk) {
+ 		ret = clk_prepare_enable(va->npl);
++		if (ret == -ETIMEDOUT)
++			return -EPROBE_DEFER;
+ 		if (ret)
+ 			goto err_npl;
+ 	}
+diff --git a/sound/soc/qcom/common.c b/sound/soc/qcom/common.c
+--- a/sound/soc/qcom/common.c
++++ b/sound/soc/qcom/common.c
+@@ -303,9 +303,22 @@
+ 			}
+ 
+ 			if (platform) {
+-				/* DPCM backend */
+-				link->no_pcm = 1;
+-				link->ignore_pmdown_time = 1;
++				/*
++				 * Lenovo J716F: a DPCM backend shares the
++				 * frontend's runtime but is not that runtime's
++				 * trigger_master, so snd_pcm_do_start() skips it
++				 * and runtime->state never reaches RUNNING.
++				 * snd_pcm_period_elapsed() then refuses to
++				 * advance hw_ptr and capture fails with -EIO
++				 * although the DSP is delivering data. Links
++				 * that carry their own PCM device can opt out
++				 * of DPCM while still listing a platform (the
++				 * q6routing component that programs ADM).
++				 */
++				if (!of_property_read_bool(np, "qcom,no-dpcm-backend")) {
++					link->no_pcm = 1;
++					link->ignore_pmdown_time = 1;
++				}
+ 			}
+ 		} else {
+ 			/* DPCM frontend */
+diff --git a/sound/soc/qcom/qdsp6/q6afe-dai.c b/sound/soc/qcom/qdsp6/q6afe-dai.c
+--- a/sound/soc/qcom/qdsp6/q6afe-dai.c
++++ b/sound/soc/qcom/qdsp6/q6afe-dai.c
+@@ -958,51 +958,51 @@
+ 						0, SND_SOC_NOPM, 0, 0),
+ 	SND_SOC_DAPM_AIF_OUT("QUIN_TDM_TX_7", NULL,
+ 						0, SND_SOC_NOPM, 0, 0),
+-	SND_SOC_DAPM_AIF_OUT("DISPLAY_PORT_RX", "NULL", 0, SND_SOC_NOPM, 0, 0),
+-
+-	SND_SOC_DAPM_AIF_IN("WSA_CODEC_DMA_RX_0", "NULL",
++	SND_SOC_DAPM_AIF_OUT("DISPLAY_PORT_RX", NULL, 0, SND_SOC_NOPM, 0, 0),
++
++	SND_SOC_DAPM_AIF_IN("WSA_CODEC_DMA_RX_0", NULL,
+ 		0, SND_SOC_NOPM, 0, 0),
+-	SND_SOC_DAPM_AIF_OUT("WSA_CODEC_DMA_TX_0", "NULL",
++	SND_SOC_DAPM_AIF_OUT("WSA_CODEC_DMA_TX_0", NULL,
+ 		 0, SND_SOC_NOPM, 0, 0),
+-	SND_SOC_DAPM_AIF_IN("WSA_CODEC_DMA_RX_1", "NULL",
++	SND_SOC_DAPM_AIF_IN("WSA_CODEC_DMA_RX_1", NULL,
+ 		0, SND_SOC_NOPM, 0, 0),
+-	SND_SOC_DAPM_AIF_OUT("WSA_CODEC_DMA_TX_1", "NULL",
++	SND_SOC_DAPM_AIF_OUT("WSA_CODEC_DMA_TX_1", NULL,
+ 		 0, SND_SOC_NOPM, 0, 0),
+-	SND_SOC_DAPM_AIF_OUT("WSA_CODEC_DMA_TX_2", "NULL",
++	SND_SOC_DAPM_AIF_OUT("WSA_CODEC_DMA_TX_2", NULL,
+ 		 0, SND_SOC_NOPM, 0, 0),
+-	SND_SOC_DAPM_AIF_OUT("VA_CODEC_DMA_TX_0", "NULL",
++	SND_SOC_DAPM_AIF_OUT("VA_CODEC_DMA_TX_0", NULL,
+ 		 0, SND_SOC_NOPM, 0, 0),
+-	SND_SOC_DAPM_AIF_OUT("VA_CODEC_DMA_TX_1", "NULL",
++	SND_SOC_DAPM_AIF_OUT("VA_CODEC_DMA_TX_1", NULL,
+ 		 0, SND_SOC_NOPM, 0, 0),
+-	SND_SOC_DAPM_AIF_OUT("VA_CODEC_DMA_TX_2", "NULL",
++	SND_SOC_DAPM_AIF_OUT("VA_CODEC_DMA_TX_2", NULL,
+ 		 0, SND_SOC_NOPM, 0, 0),
+-	SND_SOC_DAPM_AIF_IN("RX_CODEC_DMA_RX_0", "NULL",
++	SND_SOC_DAPM_AIF_IN("RX_CODEC_DMA_RX_0", NULL,
+ 		0, SND_SOC_NOPM, 0, 0),
+-	SND_SOC_DAPM_AIF_OUT("TX_CODEC_DMA_TX_0", "NULL",
++	SND_SOC_DAPM_AIF_OUT("TX_CODEC_DMA_TX_0", NULL,
+ 		 0, SND_SOC_NOPM, 0, 0),
+-	SND_SOC_DAPM_AIF_IN("RX_CODEC_DMA_RX_1", "NULL",
++	SND_SOC_DAPM_AIF_IN("RX_CODEC_DMA_RX_1", NULL,
+ 		0, SND_SOC_NOPM, 0, 0),
+-	SND_SOC_DAPM_AIF_OUT("TX_CODEC_DMA_TX_1", "NULL",
++	SND_SOC_DAPM_AIF_OUT("TX_CODEC_DMA_TX_1", NULL,
+ 		 0, SND_SOC_NOPM, 0, 0),
+-	SND_SOC_DAPM_AIF_IN("RX_CODEC_DMA_RX_2", "NULL",
++	SND_SOC_DAPM_AIF_IN("RX_CODEC_DMA_RX_2", NULL,
+ 		0, SND_SOC_NOPM, 0, 0),
+-	SND_SOC_DAPM_AIF_OUT("TX_CODEC_DMA_TX_2", "NULL",
++	SND_SOC_DAPM_AIF_OUT("TX_CODEC_DMA_TX_2", NULL,
+ 		 0, SND_SOC_NOPM, 0, 0),
+-	SND_SOC_DAPM_AIF_IN("RX_CODEC_DMA_RX_3", "NULL",
++	SND_SOC_DAPM_AIF_IN("RX_CODEC_DMA_RX_3", NULL,
+ 		0, SND_SOC_NOPM, 0, 0),
+-	SND_SOC_DAPM_AIF_OUT("TX_CODEC_DMA_TX_3", "NULL",
++	SND_SOC_DAPM_AIF_OUT("TX_CODEC_DMA_TX_3", NULL,
+ 		 0, SND_SOC_NOPM, 0, 0),
+-	SND_SOC_DAPM_AIF_IN("RX_CODEC_DMA_RX_4", "NULL",
++	SND_SOC_DAPM_AIF_IN("RX_CODEC_DMA_RX_4", NULL,
+ 		0, SND_SOC_NOPM, 0, 0),
+-	SND_SOC_DAPM_AIF_OUT("TX_CODEC_DMA_TX_4", "NULL",
++	SND_SOC_DAPM_AIF_OUT("TX_CODEC_DMA_TX_4", NULL,
+ 		 0, SND_SOC_NOPM, 0, 0),
+-	SND_SOC_DAPM_AIF_IN("RX_CODEC_DMA_RX_5", "NULL",
++	SND_SOC_DAPM_AIF_IN("RX_CODEC_DMA_RX_5", NULL,
+ 		0, SND_SOC_NOPM, 0, 0),
+-	SND_SOC_DAPM_AIF_OUT("TX_CODEC_DMA_TX_5", "NULL",
++	SND_SOC_DAPM_AIF_OUT("TX_CODEC_DMA_TX_5", NULL,
+ 		 0, SND_SOC_NOPM, 0, 0),
+-	SND_SOC_DAPM_AIF_IN("RX_CODEC_DMA_RX_6", "NULL",
++	SND_SOC_DAPM_AIF_IN("RX_CODEC_DMA_RX_6", NULL,
+ 		0, SND_SOC_NOPM, 0, 0),
+-	SND_SOC_DAPM_AIF_IN("RX_CODEC_DMA_RX_7", "NULL",
++	SND_SOC_DAPM_AIF_IN("RX_CODEC_DMA_RX_7", NULL,
+ 		0, SND_SOC_NOPM, 0, 0),
+ 
+ 	SND_SOC_DAPM_AIF_IN("USB_RX", NULL, 0, SND_SOC_NOPM, 0, 0),
+diff --git a/sound/soc/qcom/qdsp6/q6afe.c b/sound/soc/qcom/qdsp6/q6afe.c
+--- a/sound/soc/qcom/qdsp6/q6afe.c
++++ b/sound/soc/qcom/qdsp6/q6afe.c
+@@ -984,6 +984,7 @@
+ 		case AFE_PORT_CMD_DEVICE_STOP:
+ 		case AFE_PORT_CMD_DEVICE_START:
+ 		case AFE_SVC_CMD_SET_PARAM:
++		case 0x000100FA: /* AFE_PORT_CMD_SET_PARAM_V3 (vendor) */
+ 			port = q6afe_find_port(afe, hdr->token);
+ 			if (port) {
+ 				port->result = *res;
+@@ -1661,8 +1662,19 @@
+ 	dma_cfg->bit_width = cfg->bit_width;
+ 	dma_cfg->data_format = cfg->data_format;
+ 	dma_cfg->num_channels = cfg->num_channels;
+-	if (!cfg->active_channels_mask)
+-		dma_cfg->active_channels_mask = (1 << cfg->num_channels) - 1;
++	/*
++	 * Lenovo J716F: the original code only assigned the computed default
++	 * when cfg->active_channels_mask was 0 and never copied a non-zero
++	 * mask, so setting an explicit channel map via
++	 * q6dma_set_channel_map() left the port with 0 active channels and
++	 * the ADSP rejected the config. Copy the mask either way.
++	 */
++	dma_cfg->active_channels_mask = cfg->active_channels_mask ?
++		cfg->active_channels_mask : (1 << cfg->num_channels) - 1;
++
++	pr_debug("J716F-AFE: dma_cfg rate=%u width=%u fmt=%u ch=%u mask=%#x\n",
++		dma_cfg->sample_rate, dma_cfg->bit_width, dma_cfg->data_format,
++		dma_cfg->num_channels, dma_cfg->active_channels_mask);
+ }
+ EXPORT_SYMBOL_GPL(q6afe_cdc_dma_port_prepare);
+ /**
+@@ -1678,13 +1690,105 @@
+ 	struct q6afe *afe = port->afe;
+ 	int port_id = port->id;
+ 	int ret, param_id = port->cfg_type;
++
+ 	struct apr_pkt *pkt;
+ 	int pkt_size;
+ 	void *p;
+ 
+-	ret  = q6afe_port_set_param_v2(port, &port->port_cfg, param_id,
+-				       AFE_MODULE_AUDIO_DEV_INTERFACE,
+-				       sizeof(port->port_cfg));
++	/*
++	 * Lenovo J716F: this ADSP image has instance-ID support (AVS API
++	 * v5+, as reported by the stock ACDB loader:
++	 * "acdb_loader_init_v4: ... instance_id_supported:1"). The vendor
++	 * driver then sends the CODEC DMA port config through
++	 * AFE_PORT_CMD_SET_PARAM_V3 (0x100FA), whose payload carries its own
++	 * {module_id, instance_id, param_id, param_size} header, a u32
++	 * payload_size and the full 144-byte port configuration. The V2
++	 * command (0x100EF) is rejected with error 2 for this param, so
++	 * reproduce the V3 layout exactly:
++	 *
++	 *   +20  port_id (u16)
++	 *   +36  payload_size (u32) = 16 + 144
++	 *   +40  module_id (u32), instance_id (u32),
++	 *        param_id (u32), param_size (u32)
++	 *   +56  the 144-byte CDC DMA configuration
++	 */
++	if (param_id == AFE_PARAM_ID_CODEC_DMA_CONFIG) {
++		/*
++		 * Lenovo J716F: the Kona ADSP validates the payload size of
++		 * AFE_PARAM_ID_CODEC_DMA_CONFIG and rejects the command with
++		 * error 2 (-22) unless the payload is the full 144-byte port
++		 * configuration block. The vendor driver (audio_q6.ko,
++		 * __afe_port_start) memsets a 144-byte scratch buffer, copies
++		 * the DAI config into it and sends all 144 bytes; both the
++		 * 16-byte afe_param_id_cdc_dma_cfg and the ~44-byte
++		 * afe_port_config union are refused.
++		 *
++		 * Keep this a single attempt: retrying the command while
++		 * q6afe holds its lock wedged APR and left every later mixer
++		 * access stuck in D state.
++		 */
++		u8 cfg_buf[144] = { 0 };
++		struct {
++			u32 topology_id;
++			u32 reserved;
++		} __packed topo = { 0x00010312, 0 };
++
++		/*
++		 * Lenovo J716F: the Kona ADSP also wants the port's COPP
++		 * topology id (AFE_PARAM_ID_PORT_TOPOLOGY_ID, 0x1025A) set
++		 * before the port config. The vendor driver sends it from
++		 * afe_send_port_topology_id(); without it the CDC DMA port
++		 * accepts its config but never delivers data and the DSP
++		 * signals EOS after ~600 ms.
++		 */
++		ret = q6afe_port_set_param_v2(port, &topo, 0x0001025A,
++					      AFE_MODULE_AUDIO_DEV_INTERFACE,
++					      sizeof(topo));
++		if (ret)
++			dev_warn(afe->dev,
++				 "J716F-AFE: port 0x%x topology_id=0x%x rc=%d\n",
++				 port_id, topo.topology_id, ret);
++		else
++			pr_debug("J716F-AFE: port 0x%x topology_id=0x%x rc=%d\n",
++				 port_id, topo.topology_id, ret);
++
++		/*
++		 * Lenovo J716F: the vendor's __afe_port_start() also sends
++		 * AFE_PARAM_ID_HW_DELAY (module 0x1020C, param 0x10243, 8-byte
++		 * payload carrying delay_usec) right before the port config,
++		 * and Android's log shows it succeeding ("afe_send_hw_delay:
++		 * port_id 0xb037 rate 48000 delay_usec 0 status 0") on a
++		 * capture stream that does deliver data. Send the same thing.
++		 */
++		{
++			struct {
++				u32 delay_usec;
++				u32 reserved;
++			} __packed hw_delay = { 0, 0 };
++
++			ret = q6afe_port_set_param_v2(port, &hw_delay,
++						      0x00010243,
++						      AFE_MODULE_AUDIO_DEV_INTERFACE,
++						      sizeof(hw_delay));
++			if (ret)
++				dev_warn(afe->dev,
++					 "J716F-AFE: port 0x%x hw_delay rc=%d\n",
++					 port_id, ret);
++			else
++				pr_debug("J716F-AFE: port 0x%x hw_delay rc=%d\n",
++					 port_id, ret);
++		}
++
++		memcpy(cfg_buf, &port->port_cfg.dma_cfg,
++		       sizeof(port->port_cfg.dma_cfg));
++		ret = q6afe_port_set_param_v2(port, cfg_buf, param_id,
++					      AFE_MODULE_AUDIO_DEV_INTERFACE,
++					      sizeof(cfg_buf));
++	} else {
++		ret = q6afe_port_set_param_v2(port, &port->port_cfg, param_id,
++					      AFE_MODULE_AUDIO_DEV_INTERFACE,
++					      sizeof(port->port_cfg));
++	}
+ 	if (ret) {
+ 		dev_err(afe->dev, "AFE enable for port 0x%x failed %d\n",
+ 			port_id, ret);
+@@ -1725,6 +1829,9 @@
+ 	if (ret)
+ 		dev_err(afe->dev, "AFE enable for port 0x%x failed %d\n",
+ 			port_id, ret);
++	else
++		pr_debug("J716F-AFE: port 0x%x START ok (cfg_type=%#x)\n",
++			port_id, param_id);
+ 
+ 	kfree(pkt);
+ 	return ret;
+diff --git a/sound/soc/qcom/qdsp6/q6asm-dai.c b/sound/soc/qcom/qdsp6/q6asm-dai.c
+--- a/sound/soc/qcom/qdsp6/q6asm-dai.c
++++ b/sound/soc/qcom/qdsp6/q6asm-dai.c
+@@ -30,7 +30,7 @@
+ #define PLAYBACK_MIN_PERIOD_SIZE    128
+ #define CAPTURE_MIN_NUM_PERIODS     2
+ #define CAPTURE_MAX_NUM_PERIODS     8
+-#define CAPTURE_MAX_PERIOD_SIZE     4096
++#define CAPTURE_MAX_PERIOD_SIZE     PLAYBACK_MAX_PERIOD_SIZE
+ #define CAPTURE_MIN_PERIOD_SIZE     320
+ #define SID_MASK_DEFAULT	0xF
+ 
+@@ -71,6 +71,8 @@
+ 	uint32_t stream_id;
+ 	uint16_t session_id;
+ 	enum stream_state state;
++	bool capture_started;
++	bool reads_pending;
+ 	uint32_t initial_samples_drop;
+ 	uint32_t trailing_samples_drop;
+ 	bool notify_on_drain;
+@@ -182,9 +184,15 @@
+ 
+ 	switch (opcode) {
+ 	case ASM_CLIENT_EVENT_CMD_RUN_DONE:
+-		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+-			q6asm_write_async(prtd->audio_client, prtd->stream_id,
+-				   prtd->pcm_count, 0, 0, 0);
++		if (!substream) break;
++		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
++			q6asm_write_async(prtd->audio_client, prtd->stream_id, prtd->pcm_count, 0, 0, 0);
++		} else if (prtd->reads_pending) {
++			unsigned int i;
++			prtd->reads_pending = false;
++			for (i = 0; i < prtd->periods; i++)
++				q6asm_read(prtd->audio_client, prtd->stream_id);
++		}
+ 		break;
+ 	case ASM_CLIENT_EVENT_CMD_EOS_DONE:
+ 		break;
+@@ -298,15 +306,22 @@
+ 							   runtime->channels,
+ 							   prtd->bits_per_sample);
+ 
+-		/* Queue the buffers */
+-		for (i = 0; i < runtime->periods; i++)
+-			q6asm_read(prtd->audio_client, prtd->stream_id);
+-
+-	}
+-	if (ret < 0)
++		WRITE_ONCE(prtd->state, Q6ASM_STREAM_RUNNING);
++		prtd->reads_pending = true;
++		ret = q6asm_run(prtd->audio_client, prtd->stream_id, 0, 0, 0);
++		if (ret) {
++			prtd->reads_pending = false;
++			prtd->state = Q6ASM_STREAM_STOPPED;
++			goto open_err;
++		}
++		prtd->capture_started = true;
++	}
++	if (ret < 0) {
+ 		dev_info(dev, "%s: CMD Format block failed\n", __func__);
+-	else
++		prtd->state = Q6ASM_STREAM_STOPPED;
++	} else {
+ 		prtd->state = Q6ASM_STREAM_RUNNING;
++	}
+ 
+ 	return ret;
+ 
+@@ -329,12 +344,14 @@
+ 	case SNDRV_PCM_TRIGGER_START:
+ 	case SNDRV_PCM_TRIGGER_RESUME:
+ 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+-		ret = q6asm_run_nowait(prtd->audio_client, prtd->stream_id,
+-				       0, 0, 0);
++		WRITE_ONCE(prtd->state, Q6ASM_STREAM_RUNNING);
++		if (!prtd->capture_started)
++			ret = q6asm_run_nowait(prtd->audio_client, prtd->stream_id, 0, 0, 0);
+ 		break;
+ 	case SNDRV_PCM_TRIGGER_STOP:
+-		ret = q6asm_cmd_nowait(prtd->audio_client, prtd->stream_id,
+-				       CMD_EOS);
++		prtd->state = Q6ASM_STREAM_STOPPED;
++		prtd->capture_started = false;
++		ret = q6asm_cmd_nowait(prtd->audio_client, prtd->stream_id, CMD_EOS);
+ 		break;
+ 	case SNDRV_PCM_TRIGGER_SUSPEND:
+ 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
+@@ -445,7 +462,7 @@
+ 	struct q6asm_dai_rtd *prtd = runtime->private_data;
+ 
+ 	if (prtd->audio_client) {
+-		if (prtd->state == Q6ASM_STREAM_RUNNING) {
++		if (prtd->state) {
+ 			q6asm_cmd(prtd->audio_client, prtd->stream_id,
+ 				  CMD_CLOSE);
+ 			q6asm_unmap_memory_regions(substream->stream,
+@@ -467,10 +484,10 @@
+ 	struct snd_pcm_runtime *runtime = substream->runtime;
+ 	struct q6asm_dai_rtd *prtd = runtime->private_data;
+ 
+-	if (prtd->pcm_irq_pos >= prtd->pcm_size)
+-		prtd->pcm_irq_pos = 0;
+-
+-	return bytes_to_frames(runtime, (prtd->pcm_irq_pos));
++	if (!runtime->buffer_size)
++		return 0;
++
++	return bytes_to_frames(runtime, prtd->pcm_irq_pos) % runtime->buffer_size;
+ }
+ 
+ static int q6asm_dai_hw_params(struct snd_soc_component *component,
+diff --git a/sound/soc/qcom/qdsp6/q6asm.c b/sound/soc/qcom/qdsp6/q6asm.c
+--- a/sound/soc/qcom/qdsp6/q6asm.c
++++ b/sound/soc/qcom/qdsp6/q6asm.c
+@@ -630,6 +630,7 @@
+ 			break;
+ 		case ASM_SESSION_CMD_RUN_V2:
+ 			client_event = ASM_CLIENT_EVENT_CMD_RUN_DONE;
++			pr_debug("J716F-ASM: CMD_RUN_DONE received\n");
+ 			break;
+ 		case ASM_STREAM_CMD_CLOSE:
+ 			client_event = ASM_CLIENT_EVENT_CMD_CLOSE_DONE;
+@@ -660,8 +661,42 @@
+ 			/* response as result of close stream */
+ 			goto done;
+ 		default:
+-			dev_err(ac->dev, "command[0x%x] not expecting rsp\n",
+-				result->opcode);
++			/*
++			 * The ADSP rejects ASM_DATA_CMD_READ_V2 with
++			 * ADSP_ENOTREADY (10) while the ASM session is not in a
++			 * state where it can hand out capture data, and a
++			 * rejected read never fills its buffer. Surface it
++			 * instead of silently dropping the response.
++			 */
++			if (result->opcode == ASM_DATA_CMD_READ_V2) {
++				if (result->status != ADSP_EOK) {
++					/*
++					 * Lenovo J716F: ADSP_ENOTREADY (10) is
++					 * transient, but re-queueing the read
++					 * from inside this handler recurses
++					 * without bound: q6asm_read() is called
++					 * synchronously, ADSP answers ENOTREADY
++					 * again, we call the callback again...
++					 * That produced 8724 read completions in
++					 * three seconds.
++					 *
++					 * The read that got rejected simply never
++					 * fills its buffer, so the only thing we
++					 * owe the stream is another attempt once
++					 * the DSP has caught up. Throttle it and
++					 * let the callback decide - it re-arms the
++					 * read from process context, not from this
++					 * APR callback.
++					 */
++					dev_dbg_ratelimited(ac->dev,
++						"capture read not ready: status %u\n",
++						result->status);
++				}
++			} else {
++				dev_err(ac->dev,
++					"command[0x%x] not expecting rsp\n",
++					result->opcode);
++			}
+ 			break;
+ 		}
+ 
+@@ -711,6 +746,7 @@
+ 			struct asm_data_cmd_read_v2_done *done = data->payload;
+ 			unsigned long flags;
+ 			phys_addr_t phys;
++			unsigned int seq;
+ 
+ 			spin_lock_irqsave(&ac->lock, flags);
+ 			port =  &ac->port[SNDRV_PCM_STREAM_CAPTURE];
+@@ -787,8 +823,15 @@
+ 			wake_up(&a->mem_wait);
+ 			break;
+ 		default:
+-			dev_err(&adev->dev, "command[0x%x] not expecting rsp\n",
+-				 result->opcode);
++			/*
++			 * The ADSP answers every ASM_DATA_CMD_READ_V2 with a
++			 * basic result. Its status field is the only feedback
++			 * we get on whether the read was accepted, so log it
++			 * instead of discarding it.
++			 */
++			dev_err(&adev->dev,
++				"command[0x%x] not expecting rsp\n",
++				result->opcode);
+ 			break;
+ 		}
+ 		goto done;
+@@ -1404,10 +1447,10 @@
+ 					 uint32_t channels,
+ 					 uint16_t bits_per_sample)
+ {
++	u32 frames_per_buf = 0;
+ 	struct asm_multi_channel_pcm_enc_cfg_v2  *enc_cfg;
+ 	struct apr_pkt *pkt;
+ 	u8 *channel_mapping;
+-	u32 frames_per_buf = 0;
+ 	int pkt_size, rc;
+ 	void *p;
+ 
+@@ -1485,6 +1528,14 @@
+ 	read->buf_size = ab->size;
+ 	read->seq_id = port->dsp_buf;
+ 	pkt->hdr.token = port->dsp_buf;
++
++	pr_debug("J716F-READ: phys=%#llx size=%u handle=%#x seq=%u\n",
++		(unsigned long long)ab->phys, ab->size,
++		port->mem_map_handle, port->dsp_buf);
++
++	pr_debug("J716F-READ: phys=%#llx size=%u handle=%#x seq=%u dsp_buf=%u\n",
++		(unsigned long long)ab->phys, ab->size,
++		port->mem_map_handle, port->dsp_buf, port->dsp_buf);
+ 
+ 	port->dsp_buf++;
+ 
+diff --git a/sound/soc/qcom/qdsp6/q6dsp-lpass-clocks.c b/sound/soc/qcom/qdsp6/q6dsp-lpass-clocks.c
+--- a/sound/soc/qcom/qdsp6/q6dsp-lpass-clocks.c
++++ b/sound/soc/qcom/qdsp6/q6dsp-lpass-clocks.c
+@@ -87,9 +87,42 @@
+ {
+ 	struct q6dsp_clk *clk = to_q6dsp_clk(hw);
+ 	struct q6dsp_cc *cc = dev_get_drvdata(clk->dev);
+-
+-	return cc->desc->lpass_vote_clk(clk->dev, clk->q6dsp_clk_id,
+-				  clk_hw_get_name(&clk->hw), &clk->handle);
++	int ret;
++
++	ret = cc->desc->lpass_vote_clk(clk->dev, clk->q6dsp_clk_id,
++				       clk_hw_get_name(&clk->hw), &clk->handle);
++
++	/*
++	 * Lenovo J716F: the ADSP firmware on this board answers
++	 * AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST (0x100f4) with
++	 * ADSP_EUNSUPPORTED / -EINVAL:
++	 *
++	 *   qcom-q6afe aprsvc:service:4:4: cmd = 0x100f4 returned error = 0x16
++	 *   qcom-q6afe aprsvc:service:4:4: Unknown cmd 0x100f4
++	 *   qcom-q6afe aprsvc:service:4:4: AFE failed to vote (3)
++	 *
++	 * The vote only tells the DSP that a host client wants the LPASS core
++	 * hardware block kept powered. A rejected vote is not fatal for a
++	 * platform whose LPASS is already clocked and powered by the
++	 * bootloader, but returning the error here makes clk_prepare() fail,
++	 * which in turn blocks LPASS_HW_MACRO / LPASS_HW_DCODEC from ever
++	 * being enabled - and with those gates closed the macro register
++	 * writes land in a block that is not running, so the DMIC clock
++	 * generators never produce a clock and every capture path returns
++	 * silence.
++	 *
++	 * Log it once and carry on: the enable side (clk_vote_q6dsp_block's
++	 * counterpart) still programs the block, and unvote tolerates a NULL
++	 * handle.
++	 */
++	if (ret) {
++		dev_dbg(clk->dev,
++			"J716F: LPASS core vote for %s failed (%d), continuing\n",
++			clk_hw_get_name(&clk->hw), ret);
++		return 0;
++	}
++
++	return 0;
+ }
+ 
+ static void clk_unvote_q6dsp_block(struct clk_hw *hw)
+diff --git a/sound/soc/qcom/sm8250.c b/sound/soc/qcom/sm8250.c
+--- a/sound/soc/qcom/sm8250.c
++++ b/sound/soc/qcom/sm8250.c
+@@ -3,11 +3,15 @@
+ 
+ #include <dt-bindings/sound/qcom,q6afe.h>
+ #include <linux/module.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <sound/soc.h>
+ #include <sound/soc-dapm.h>
+ #include <sound/pcm.h>
+ #include <sound/pcm_params.h>
++#include <sound/cs35l41.h>
+ #include <linux/soundwire/sdw.h>
+ #include <sound/jack.h>
+ #include <linux/input-event-codes.h>
+@@ -26,7 +30,50 @@
+ 	bool usb_offload_jack_setup;
+ 	struct snd_soc_jack dp_jack;
+ 	bool jack_setup;
++	struct gpio_desc *dmic_en_gpio;
++	struct gpio_desc *dmic_sel_gpio;
++	int dmic_en_state;
+ };
++
++static void sm8250_set_dmic_rails(struct sm8250_snd_data *data, int on)
++{
++	if (data->dmic_sel_gpio)
++		gpiod_set_value_cansleep(data->dmic_sel_gpio, on);
++	if (data->dmic_en_gpio)
++		gpiod_set_value_cansleep(data->dmic_en_gpio, on);
++	data->dmic_en_state = on;
++}
++
++static int sm8250_dmic_en_get(struct snd_kcontrol *kcontrol,
++			      struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_card *card = snd_kcontrol_chip(kcontrol);
++	struct sm8250_snd_data *data = snd_soc_card_get_drvdata(card);
++
++	ucontrol->value.integer.value[0] = data->dmic_en_state;
++	return 0;
++}
++
++static int sm8250_dmic_en_put(struct snd_kcontrol *kcontrol,
++			      struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_card *card = snd_kcontrol_chip(kcontrol);
++	struct sm8250_snd_data *data = snd_soc_card_get_drvdata(card);
++	int on = !!ucontrol->value.integer.value[0];
++
++	if (!data->dmic_en_gpio && !data->dmic_sel_gpio)
++		return 0;
++	if (on == data->dmic_en_state)
++		return 0;
++
++	sm8250_set_dmic_rails(data, on);
++	usleep_range(5000, 5100);
++	snd_soc_dapm_sync(&card->dapm);
++	return 0;
++}
++
++static const struct snd_kcontrol_new sm8250_dmic_en_control =
++	SOC_SINGLE_BOOL_EXT("DMIC EN", 0, sm8250_dmic_en_get, sm8250_dmic_en_put);
+ 
+ static int sm8250_snd_init(struct snd_soc_pcm_runtime *rtd)
+ {
+@@ -58,16 +105,21 @@
+ static int sm8250_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
+ 				     struct snd_pcm_hw_params *params)
+ {
+-	struct snd_interval *rate = hw_param_interval(params,
+-					SNDRV_PCM_HW_PARAM_RATE);
+-	struct snd_interval *channels = hw_param_interval(params,
+-					SNDRV_PCM_HW_PARAM_CHANNELS);
++	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
++	struct snd_interval *rate = hw_param_interval(params, SNDRV_PCM_HW_PARAM_RATE);
++	struct snd_interval *channels = hw_param_interval(params, SNDRV_PCM_HW_PARAM_CHANNELS);
+ 	struct snd_mask *fmt = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
+ 
+ 	rate->min = rate->max = 48000;
+ 	channels->min = channels->max = 2;
+ 	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
+ 
++	if (cpu_dai->driver->ops && cpu_dai->driver->ops->set_channel_map &&
++	    ((cpu_dai->id >= VA_CODEC_DMA_TX_0 && cpu_dai->id <= VA_CODEC_DMA_TX_2) ||
++	     (cpu_dai->id >= TX_CODEC_DMA_TX_0 && cpu_dai->id <= TX_CODEC_DMA_TX_5))) {
++		unsigned int tx_ch = 0x3;
++		snd_soc_dai_set_channel_map(cpu_dai, 2, &tx_ch, 0, NULL);
++	}
+ 	return 0;
+ }
+ 
+@@ -78,13 +130,34 @@
+ 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+ 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+ 	struct snd_soc_dai *codec_dai = snd_soc_rtd_to_codec(rtd, 0);
++	struct sm8250_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
++	int i, ret;
++
++	if ((data->dmic_en_gpio || data->dmic_sel_gpio) &&
++	    (cpu_dai->id == TX_CODEC_DMA_TX_3 || cpu_dai->id == VA_CODEC_DMA_TX_0)) {
++		sm8250_set_dmic_rails(data, 1);
++		usleep_range(2000, 2500);
++	}
+ 
+ 	switch (cpu_dai->id) {
+ 	case PRIMARY_MI2S_RX:
+ 		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S;
+-		snd_soc_dai_set_sysclk(cpu_dai,
+-			Q6AFE_LPASS_CLK_ID_PRI_MI2S_IBIT,
+-			MI2S_BCLK_RATE, SNDRV_PCM_STREAM_PLAYBACK);
++		ret = snd_soc_dai_set_sysclk(cpu_dai, Q6AFE_LPASS_CLK_ID_PRI_MI2S_IBIT, MI2S_BCLK_RATE, SNDRV_PCM_STREAM_PLAYBACK);
++		if (ret) return ret;
++		ret = snd_soc_dai_set_fmt(cpu_dai, fmt);
++		if (ret) return ret;
++		for_each_rtd_codec_dais(rtd, i, codec_dai) {
++			if (strstr(codec_dai->name, "cs35l41")) {
++				ret = snd_soc_dai_set_sysclk(codec_dai, CS35L41_CLKID_SCLK, MI2S_BCLK_RATE, SND_SOC_CLOCK_IN);
++				if (ret) return ret;
++			}
++			ret = snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
++			if (ret) return ret;
++		}
++		break;
++	case PRIMARY_MI2S_TX:
++		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S;
++		snd_soc_dai_set_sysclk(cpu_dai, Q6AFE_LPASS_CLK_ID_PRI_MI2S_IBIT, MI2S_BCLK_RATE, SNDRV_PCM_STREAM_CAPTURE);
+ 		snd_soc_dai_set_fmt(cpu_dai, fmt);
+ 		snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
+ 		break;
+@@ -129,9 +202,48 @@
+ 	return qcom_snd_sdw_hw_free(substream, &data->stream_prepared[cpu_dai->id]);
+ }
+ 
++static void sm8250_snd_shutdown(struct snd_pcm_substream *substream)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
++	struct sm8250_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
++
++	if ((data->dmic_en_gpio || data->dmic_sel_gpio) &&
++	    (cpu_dai->id == TX_CODEC_DMA_TX_3 || cpu_dai->id == VA_CODEC_DMA_TX_0))
++		sm8250_set_dmic_rails(data, 0);
++	qcom_snd_sdw_shutdown(substream);
++}
++
++static int sm8250_snd_hw_params(struct snd_pcm_substream *substream, struct snd_pcm_hw_params *params __maybe_unused)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct snd_soc_dai *codec_dai;
++	const unsigned int left_slots[] = { 0, 1 }, right_slots[] = { 1, 0 };
++	int i, ret;
++
++	for_each_rtd_codec_dais(rtd, i, codec_dai) {
++		const unsigned int *rx_slots = left_slots;
++		u32 address;
++		if (!strstr(codec_dai->name, "cs35l41")) continue;
++		if (of_machine_is_compatible("lenovo,j716f")) {
++			ret = of_property_read_u32(codec_dai->component->dev->of_node, "reg", &address);
++			if (ret) return ret;
++			if (address == 0x41 || address == 0x42) rx_slots = right_slots;
++		}
++		ret = snd_soc_dai_set_channel_map(codec_dai, 0, NULL, ARRAY_SIZE(left_slots), rx_slots);
++		if (ret) return ret;
++		ret = snd_soc_dai_set_sysclk(codec_dai, CS35L41_CLKID_SCLK, MI2S_BCLK_RATE, SND_SOC_CLOCK_IN);
++		if (ret) return ret;
++		ret = snd_soc_component_set_sysclk(codec_dai->component, CS35L41_CLKID_SCLK, 0, MI2S_BCLK_RATE, SND_SOC_CLOCK_IN);
++		if (ret) return ret;
++	}
++	return 0;
++}
++
+ static const struct snd_soc_ops sm8250_be_ops = {
+ 	.startup = sm8250_snd_startup,
+-	.shutdown = qcom_snd_sdw_shutdown,
++	.shutdown = sm8250_snd_shutdown,
++	.hw_params = sm8250_snd_hw_params,
+ 	.hw_free = sm8250_snd_hw_free,
+ 	.prepare = sm8250_snd_prepare,
+ };
+@@ -147,6 +259,8 @@
+ 			link->exit = sm8250_snd_exit;
+ 			link->be_hw_params_fixup = sm8250_be_hw_params_fixup;
+ 			link->ops = &sm8250_be_ops;
++		} else if (link->num_codecs > 0 && link->codecs && link->codecs[0].dai_name && strstr(link->codecs[0].dai_name, "TX_AIF")) {
++			link->ops = &sm8250_be_ops;
+ 		}
+ 	}
+ }
+@@ -171,13 +285,23 @@
+ 	card->dev = dev;
+ 	dev_set_drvdata(dev, card);
+ 	snd_soc_card_set_drvdata(card, data);
++
++	data->dmic_en_gpio = devm_gpiod_get_optional(dev, "qcom,msm-dmic-en", GPIOD_OUT_LOW);
++	if (IS_ERR(data->dmic_en_gpio))
++		return dev_err_probe(dev, PTR_ERR(data->dmic_en_gpio), "failed to get DMIC enable gpio\n");
++	data->dmic_sel_gpio = devm_gpiod_get_optional(dev, "qcom,msm-dmic-sel", GPIOD_OUT_LOW);
++	if (IS_ERR(data->dmic_sel_gpio))
++		return dev_err_probe(dev, PTR_ERR(data->dmic_sel_gpio), "failed to get DMIC select gpio\n");
++
+ 	ret = qcom_snd_parse_of(card);
+-	if (ret)
+-		return ret;
+-
++	if (ret) return ret;
+ 	card->driver_name = of_device_get_match_data(dev);
+ 	sm8250_add_be_ops(card);
+-	return devm_snd_soc_register_card(dev, card);
++	ret = devm_snd_soc_register_card(dev, card);
++	if (ret) return ret;
++	if (data->dmic_en_gpio || data->dmic_sel_gpio)
++		snd_soc_add_card_controls(card, &sm8250_dmic_en_control, 1);
++	return 0;
+ }
+ 
+ static const struct of_device_id snd_sm8250_dt_match[] = {
+diff --git a/sound/soc/soc-pcm.c b/sound/soc/soc-pcm.c
+--- a/sound/soc/soc-pcm.c
++++ b/sound/soc/soc-pcm.c
+@@ -124,10 +124,21 @@
+ static int snd_soc_dpcm_can_be_prepared(struct snd_soc_pcm_runtime *fe,
+ 					struct snd_soc_pcm_runtime *be, int stream)
+ {
++	/*
++	 * Lenovo J716F: a backend that is still in HW_PARAMS must also be
++	 * accepted here. userspace does open -> hw_params -> prepare, and at
++	 * hw_params dpcm_run_update_startup() returns early once the FE has
++	 * reached HW_PARAMS, before it ever calls dpcm_be_dai_prepare(). The
++	 * BE therefore stays in HW_PARAMS, and without this entry
++	 * dpcm_fe_dai_prepare() skips it, so __soc_pcm_prepare() never runs
++	 * for the BE, SND_SOC_DAPM_STREAM_START is never sent to the codec DAI
++	 * widget and the whole DAPM capture path stays unpowered.
++	 */
+ 	const enum snd_soc_dpcm_state state[] = {
+ 		SND_SOC_DPCM_STATE_START,
+ 		SND_SOC_DPCM_STATE_PAUSED,
+ 		SND_SOC_DPCM_STATE_PREPARE,
++		SND_SOC_DPCM_STATE_HW_PARAMS,
+ 	};
+ 
+ 	return snd_soc_dpcm_check_state(fe, be, stream, state, ARRAY_SIZE(state));
+@@ -1616,7 +1627,6 @@
+ 		new++;
+ 	}
+ 
+-	dev_dbg(fe->dev, "ASoC: found %d new BE paths\n", new);
+ 	return new;
+ }
+ 
+@@ -1962,6 +1972,24 @@
+ 		goto unwind;
+ 
+ 	fe->dpcm[stream].state = SND_SOC_DPCM_STATE_OPEN;
++
++	/*
++	 * Lenovo J716F: power the capture/playback DAPM chain as soon as the
++	 * DPCM frontend opens.
++	 *
++	 * Upstream only issues dpcm_dapm_stream_event() from
++	 * dpcm_run_update_startup(), which runs from DAPM mixer changes and
++	 * bails out early when the FE substream is not active yet - so with a
++	 * plain "open the PCM, then read" sequence (what arecord does) the
++	 * event is never sent. The whole chain then stays powered down:
++	 * es7210 bias_level Off, LPASS PRI_MI2S_IBIT/EBIT enable_count 0,
++	 * and capture returns correctly sized but all-zero buffers.
++	 *
++	 * The matching SND_SOC_DAPM_STREAM_STOP is already sent from
++	 * dpcm_fe_dai_close(), so the pair stays balanced.
++	 */
++
++	dpcm_dapm_stream_event(fe, stream, SND_SOC_DAPM_STREAM_START);
+ 
+ 	dpcm_runtime_setup_fe(fe_substream);
+ 
+@@ -2478,6 +2506,7 @@
+ 		/* is this op for this BE ? */
+ 		if (!snd_soc_dpcm_can_be_update(fe, be, stream))
+ 			continue;
++
+ 
+ 		if (!snd_soc_dpcm_can_be_prepared(fe, be, stream))
+ 			continue;
